@@ -1,4 +1,4 @@
-unit uHttpServerFmu;
+﻿unit uHttpServerFmu;
 
 interface
 
@@ -269,6 +269,16 @@ begin
       ResultJson := FVariantPrint.KktConnectionStatusJson;
       WriteJson(AResponseInfo, ResultJson);
     end
+    else if (Method = 'GET') and (Path = '/current-status') then
+    begin
+      ResultJson := FVariantPrint.KktFiscalStatusJson;
+      WriteJson(AResponseInfo, ResultJson);
+    end
+    else if (Method = 'GET') and (Path = '/receipt-status') then
+    begin
+      ResultJson := FVariantPrint.ReceiptStatusJson(ARequestInfo.Params.Values['receiptId']);
+      WriteJson(AResponseInfo, ResultJson);
+    end
     else if (Method = 'POST') and (Path = '/print-check') then
     begin
       Body := ReadBody(ARequestInfo);
@@ -285,6 +295,12 @@ begin
     begin
       Body := ReadBody(ARequestInfo);
       ResultJson := FVariantPrint.OpenShiftJson(Body);
+      WriteJson(AResponseInfo, ResultJson);
+    end
+    else if (Method = 'POST') and ((Path = '/cash-in') or (Path = '/cash-out')) then
+    begin
+      Body := ReadBody(ARequestInfo);
+      ResultJson := FVariantPrint.CashMovementJson(Body, Path = '/cash-in');
       WriteJson(AResponseInfo, ResultJson);
     end
     else if (Method = 'POST') and (Path = '/x-report') then
@@ -339,9 +355,13 @@ begin
   except
     on E: Exception do
     begin
-      if Assigned(FVariantPrint) and Assigned(FVariantPrint.Logger) then
-        FVariantPrint.Logger.LogError('HTTP ' + Method + ' ' + Path + ': ' + E.Message);
       WriteError(AResponseInfo, E.Message, 500);
+      if Assigned(FVariantPrint) and Assigned(FVariantPrint.Logger) then
+      begin
+        FVariantPrint.Logger.LogError('HTTP ' + Method + ' ' + Path + ': ' + E.Message);
+        if (Path = '/print-check') or (Path = '/check-marks') or (Path = '/check-marks/status') then
+          FVariantPrint.Logger.LogHttp(Method, Path, Body, AResponseInfo.ContentText);
+      end;
     end;
   end;
 end;

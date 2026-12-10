@@ -4,10 +4,24 @@ interface
 
 uses
   Winapi.Windows, Winapi.Messages, System.SysUtils, System.Variants, System.Classes,
-  System.IniFiles, System.DateUtils, Vcl.Graphics, Vcl.Controls, Vcl.Forms, Vcl.Dialogs,
-  Vcl.ExtCtrls, uHttpServerFmu, Vcl.StdCtrls, uVariantPrint, uKktLog, uFormSettings;
+  System.IniFiles, System.DateUtils, System.UITypes, System.JSON, Vcl.Graphics, Vcl.Controls, Vcl.Forms, Vcl.Dialogs,
+  Vcl.ExtCtrls, Vcl.Menus, uHttpServerFmu, Vcl.StdCtrls, uVariantPrint, uKktLog, uFormSettings,
+  uAppInstance;
 
 type
+  TKktInfoThread = class(TThread)
+  private
+    FPrinter: TVariantPrint;
+    FResponseJson: string;
+    FErrorMessage: string;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(APrinter: TVariantPrint);
+    property ResponseJson: string read FResponseJson;
+    property ErrorMessage: string read FErrorMessage;
+  end;
+
   TkktServerIndyForm = class(TForm)
     ButtonStartServer: TButton;
     ButtonStopServer: TButton;
@@ -15,11 +29,25 @@ type
     HeaderLabel: TLabel;
     VersionLabel: TLabel;
     OptionsButton: TButton;
+    SaveLogsButton: TButton;
+    KktInfoGroup: TGroupBox;
+    KktOrganizationLabel: TLabel;
+    KktInnLabel: TLabel;
+    KktSerialLabel: TLabel;
+    KktOrganizationEdit: TEdit;
+    KktInnEdit: TEdit;
+    KktSerialEdit: TEdit;
+    KktInfoStatusLabel: TLabel;
+    RefreshKktInfoButton: TButton;
+    KktInfoTimer: TTimer;
+    procedure RefreshKktInfoButtonClick(Sender: TObject);
+    procedure KktInfoTimerTimer(Sender: TObject);
     procedure FormCreate(Sender: TObject);
     procedure ButtonStartServerClick(Sender: TObject);
     procedure FormDestroy(Sender: TObject);
     procedure ButtonStopServerClick(Sender: TObject);
     procedure OptionsButtonClick(Sender: TObject);
+    procedure SaveLogsButtonClick(Sender: TObject);
     procedure FormCloseQuery(Sender: TObject; var CanClose: Boolean);
   private
     HttpServer: TFmuHttpServer;
@@ -29,7 +57,15 @@ type
     FUiLogMaxLines: Integer;
     FFirstRunMessage: string;
     FTrayIcon: TTrayIcon;
+    FTrayMenu: TPopupMenu;
+    FVersion: string;
     FAllowClose: Boolean;
+    FKktInfoThread: TKktInfoThread;
+    procedure ClearKktIdentity(const StatusText: string);
+    procedure SetKktInfoStatus(const StatusText: string; IsError: Boolean = False);
+    procedure RefreshKktInfo;
+    procedure StopKktInfoRefresh;
+    procedure ApplyKktInfo(const InfoJson: string);
     procedure AppendLogLine(const Line: string);
     procedure HandleLogLine(Sender: TObject; const Line: string);
     procedure BindLoggerUi;
@@ -39,6 +75,9 @@ type
     procedure HideToTray;
     procedure RestoreFromTray;
     procedure TrayIconDblClick(Sender: TObject);
+    procedure TrayMenuOpenClick(Sender: TObject);
+    procedure TrayMenuExitClick(Sender: TObject);
+    procedure CreateTrayMenu;
     procedure HandleHttpExitRequest(Sender: TObject);
     procedure RequestRealExit;
     procedure WMQueryEndSession(var Msg: TWMQueryEndSession); message WM_QUERYENDSESSION;
@@ -53,19 +92,185 @@ implementation
 
 {$R *.dfm}
 
+constructor TKktInfoThread.Create(APrinter: TVariantPrint);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FPrinter := APrinter;
+end;
+
+procedure TKktInfoThread.Execute;
+begin
+  // KktInfoJson serializes access to the driver and uses its existing COM thread.
+  try
+    FResponseJson := FPrinter.KktInfoJson;
+  except
+    on E: Exception do
+      FErrorMessage := E.Message;
+  end;
+end;
+
+function KktInfoText(Obj: TJSONObject; const Name: string): string;
+var
+  Value: TJSONValue;
+begin
+  Result := '';
+  Value := Obj.GetValue(Name);
+  if (Value <> nil) and not (Value is TJSONNull) then
+    Result := Trim(Value.Value);
+end;
+
+procedure TkktServerIndyForm.SetKktInfoStatus(const StatusText: string;
+  IsError: Boolean);
+begin
+  KktInfoStatusLabel.Caption := StatusText;
+  KktInfoStatusLabel.Hint := StatusText;
+  if IsError then
+    KktInfoStatusLabel.Font.Color := clMaroon
+  else
+    KktInfoStatusLabel.Font.Color := clGrayText;
+end;
+
+procedure TkktServerIndyForm.ClearKktIdentity(const StatusText: string);
+begin
+  KktOrganizationEdit.Text := 'Не получено';
+  KktOrganizationEdit.Hint := '';
+  KktInnEdit.Text := 'Не получено';
+  KktSerialEdit.Text := 'Не получено';
+  Caption := Format('ККТ сервер — порт %d', [FListenPort]);
+  SetKktInfoStatus(StatusText);
+end;
+
+procedure TkktServerIndyForm.RefreshKktInfo;
+begin
+  if Assigned(FKktInfoThread) then
+    Exit;
+  if not ServerIsRunning or not Assigned(FVariantPrint) then
+    Exit;
+  ClearKktIdentity('Получение реквизитов ККТ...');
+  RefreshKktInfoButton.Enabled := False;
+  try
+    FKktInfoThread := TKktInfoThread.Create(FVariantPrint);
+    FKktInfoThread.Start;
+    KktInfoTimer.Enabled := True;
+  except
+    on E: Exception do
+    begin
+      FreeAndNil(FKktInfoThread);
+      RefreshKktInfoButton.Enabled := True;
+      SetKktInfoStatus('Не удалось прочитать реквизиты: ' + E.Message, True);
+    end;
+  end;
+end;
+
+procedure TkktServerIndyForm.StopKktInfoRefresh;
+begin
+  KktInfoTimer.Enabled := False;
+  RefreshKktInfoButton.Enabled := False;
+  // The worker must finish before FVariantPrint is replaced or destroyed.
+  if Assigned(FKktInfoThread) then
+  begin
+    if FKktInfoThread.Started then
+      FKktInfoThread.WaitFor;
+    FreeAndNil(FKktInfoThread);
+  end;
+end;
+
+procedure TkktServerIndyForm.RefreshKktInfoButtonClick(Sender: TObject);
+begin
+  RefreshKktInfo;
+end;
+
+procedure TkktServerIndyForm.ApplyKktInfo(const InfoJson: string);
+var
+  Value: TJSONValue;
+  Root: TJSONObject;
+  OrganizationName, Inn, Serial, StatusText, Description: string;
+  MissingFields: Boolean;
+begin
+  Value := TJSONObject.ParseJSONValue(InfoJson);
+  try
+    if not (Value is TJSONObject) then
+      raise Exception.Create('Некорректный ответ при чтении реквизитов ККТ');
+    Root := TJSONObject(Value);
+    if KktInfoText(Root, 'result') <> '1' then
+    begin
+      Description := KktInfoText(Root, 'description');
+      if Description = '' then
+        Description := 'ККТ не вернула реквизиты';
+      raise Exception.Create(Description);
+    end;
+    OrganizationName := KktInfoText(Root, 'organizationName');
+    Inn := KktInfoText(Root, 'inn');
+    Serial := KktInfoText(Root, 'serialNumber');
+    if OrganizationName <> '' then
+    begin
+      KktOrganizationEdit.Text := OrganizationName;
+      KktOrganizationEdit.Hint := OrganizationName;
+    end;
+    if Inn <> '' then
+      KktInnEdit.Text := Inn;
+    if Serial <> '' then
+    begin
+      KktSerialEdit.Text := Serial;
+      Caption := Format('ККТ № %s — порт %d', [Serial, FListenPort]);
+    end;
+    MissingFields := (OrganizationName = '') or (Inn = '') or (Serial = '');
+    if MissingFields then
+      StatusText := 'Часть реквизитов не получена. Проверьте связь и нажмите «Обновить».'
+    else
+      StatusText := 'Реквизиты получены в ' + FormatDateTime('hh:nn:ss', Now);
+    if SameText(KktInfoText(Root, 'emulation'), 'true') then
+      StatusText := 'ЭМУЛЯЦИЯ ККТ. ' + StatusText;
+    SetKktInfoStatus(StatusText, MissingFields);
+  finally
+    Value.Free;
+  end;
+end;
+
+procedure TkktServerIndyForm.KktInfoTimerTimer(Sender: TObject);
+var
+  InfoJson, ErrorMessage: string;
+begin
+  if not Assigned(FKktInfoThread) then
+    Exit;
+  if not FKktInfoThread.Finished then
+    Exit;
+  KktInfoTimer.Enabled := False;
+  FKktInfoThread.WaitFor;
+  InfoJson := FKktInfoThread.ResponseJson;
+  ErrorMessage := FKktInfoThread.ErrorMessage;
+  FreeAndNil(FKktInfoThread);
+  RefreshKktInfoButton.Enabled := ServerIsRunning;
+  try
+    if ErrorMessage <> '' then
+      raise Exception.Create(ErrorMessage);
+    ApplyKktInfo(InfoJson);
+  except
+    on E: Exception do
+    begin
+      ClearKktIdentity('');
+      SetKktInfoStatus('Не удалось прочитать реквизиты: ' + E.Message, True);
+    end;
+  end;
+end;
+
 procedure TkktServerIndyForm.FormCreate(Sender: TObject);
 begin
   FAllowClose := False;
+  FVersion := TFmuHttpServer.ReadExeFileVersion;
   FTrayIcon := TTrayIcon.Create(Self);
   FTrayIcon.Visible := False;
-  FTrayIcon.Hint := 'ККТ сервер (в трее; выход только через HTTP /exit)';
+  FTrayIcon.Hint := 'ККТ сервер ' + FVersion;
   FTrayIcon.OnDblClick := TrayIconDblClick;
+  CreateTrayMenu;
   if not Application.Icon.Empty then
     FTrayIcon.Icon.Assign(Application.Icon)
   else if not Icon.Empty then
     FTrayIcon.Icon.Assign(Icon);
 
-  VersionLabel.Caption := 'Версия: ' + TFmuHttpServer.ReadExeFileVersion;
+  VersionLabel.Caption := 'Версия: ' + FVersion;
+  ClearKktIdentity('Сервер не запущен');
   ButtonStartServerClick(nil);
 end;
 
@@ -148,7 +353,7 @@ begin
   Hide;
   if Assigned(FVariantPrint) and Assigned(FVariantPrint.Logger) then
     FVariantPrint.Logger.LogInfo(
-      'Окно скрыто в трей (процесс работает; выход: POST/GET /exit)');
+      'Окно скрыто в трей (процесс работает; выход: меню значка в трее или POST/GET /exit)');
 end;
 
 procedure TkktServerIndyForm.RestoreFromTray;
@@ -159,11 +364,52 @@ begin
   SetForegroundWindow(Handle);
   if Assigned(FTrayIcon) then
     FTrayIcon.Visible := False;
+  RefreshKktInfo;
 end;
 
 procedure TkktServerIndyForm.TrayIconDblClick(Sender: TObject);
 begin
   RestoreFromTray;
+end;
+
+procedure TkktServerIndyForm.CreateTrayMenu;
+var
+  Item: TMenuItem;
+begin
+  FTrayMenu := TPopupMenu.Create(Self);
+
+  Item := TMenuItem.Create(FTrayMenu);
+  Item.Caption := 'Открыть';
+  Item.Default := True;
+  Item.OnClick := TrayMenuOpenClick;
+  FTrayMenu.Items.Add(Item);
+
+  FTrayMenu.Items.Add(NewLine);
+
+  Item := TMenuItem.Create(FTrayMenu);
+  Item.Caption := 'Выход';
+  Item.OnClick := TrayMenuExitClick;
+  FTrayMenu.Items.Add(Item);
+
+  FTrayIcon.PopupMenu := FTrayMenu;
+end;
+
+procedure TkktServerIndyForm.TrayMenuOpenClick(Sender: TObject);
+begin
+  RestoreFromTray;
+end;
+
+procedure TkktServerIndyForm.TrayMenuExitClick(Sender: TObject);
+begin
+  // Закрытие окна прячет в трей; реальный выход — только явно, с подтверждением
+  if MessageDlg(Format(
+    'Завершить ККТ сервер (порт %d)?'#13#10 +
+    'Печать чеков из 1С будет недоступна до следующего запуска.', [FListenPort]),
+    mtConfirmation, [mbYes, mbNo], 0) <> mrYes then
+    Exit;
+  if Assigned(FVariantPrint) and Assigned(FVariantPrint.Logger) then
+    FVariantPrint.Logger.LogInfo('Выход из меню трея: завершение процесса');
+  RequestRealExit;
 end;
 
 procedure TkktServerIndyForm.RequestRealExit;
@@ -211,9 +457,41 @@ begin
     FUiLogMaxLines := FSettings.ReadInteger('Log', 'UiMaxLines', 2000);
 end;
 
+procedure TkktServerIndyForm.SaveLogsButtonClick(Sender: TObject);
+var
+  Dialog: TSaveDialog;
+  Logger, TemporaryLogger: TKktLogger;
+begin
+  Dialog := TSaveDialog.Create(Self);
+  TemporaryLogger := nil;
+  try
+    Dialog.Title := 'Сохранить логи Delphi-АТОЛ за последние 10 дней';
+    Dialog.Filter := 'ZIP (*.zip)|*.zip';
+    Dialog.DefaultExt := 'zip';
+    Dialog.FileName := 'DelphiATOL-KKT-' + FormatDateTime('yyyymmdd-hhnnss', Now) + '.zip';
+    Dialog.Options := [ofOverwritePrompt, ofPathMustExist, ofNoChangeDir];
+    if not Dialog.Execute then Exit;
+    try
+      if Assigned(FVariantPrint) then
+        Logger := FVariantPrint.Logger
+      else
+      begin
+        EnsureSettings;
+        TemporaryLogger := TKktLogger.Create(FSettings, TFormSettings.GetDefaultLogFileName);
+        Logger := TemporaryLogger;
+      end;
+      Logger.SaveArchive(Dialog.FileName);
+      ShowMessage('Архив сохранён: ' + Dialog.FileName);
+    except
+      on E: Exception do MessageDlg(E.Message, mtError, [mbOK], 0);
+    end;
+  finally
+    TemporaryLogger.Free;
+    Dialog.Free;
+  end;
+end;
+
 procedure TkktServerIndyForm.ButtonStartServerClick(Sender: TObject);
-const
-  DefaultKktPort = 2580;
 var
   KktPort: Integer;
 begin
@@ -227,12 +505,23 @@ begin
   end;
 
   EnsureSettings;
-  KktPort := FSettings.ReadInteger('HttpServer', 'Port', DefaultKktPort);
+  KktPort := TFormSettings.GetHttpPort(FSettings);
+  // Порт мог смениться в настройках — он не должен совпадать с портом другого экземпляра
+  if not TAppInstance.TryLockPort(KktPort) then
+  begin
+    ShowMessage(Format(
+      'HTTP-порт %d занят другим экземпляром ККТ сервера. Укажите другой порт в настройках.',
+      [KktPort]));
+    Exit;
+  end;
   FListenPort := KktPort;
+  FTrayIcon.Hint := Format('ККТ сервер %s, порт %d', [FVersion, KktPort]);
   FUiLogMaxLines := FSettings.ReadInteger('Log', 'UiMaxLines', 2000);
 
   // Пересоздаём ядро ККТ при каждом старте — иначе Emulation/АТОЛ из INI
   // не подхватятся после Stop → Настройки → Start (без перезапуска exe).
+  StopKktInfoRefresh;
+  ClearKktIdentity('Сервер запускается...');
   UnbindLoggerUi;
   FreeAndNil(HttpServer);
   FreeAndNil(FVariantPrint);
@@ -263,13 +552,16 @@ begin
   ButtonStartServer.Caption := Format('Сервер запущен (%d)', [KktPort]);
   ButtonStartServer.Enabled := False;
   ButtonStopServer.Enabled := True;
+  RefreshKktInfo;
 end;
 
 procedure TkktServerIndyForm.ButtonStopServerClick(Sender: TObject);
 begin
   if not Assigned(HttpServer) then Exit;
   if not HttpServer.Active then Exit;
+  StopKktInfoRefresh;
   HttpServer.Stop;
+  ClearKktIdentity('Сервер остановлен. Реквизиты будут обновлены после запуска.');
   if Assigned(FVariantPrint) then
     FVariantPrint.Logger.LogInfo(Format('HTTP-сервер остановлен (порт %d)', [FListenPort]));
   ButtonStartServer.Caption := 'Старт';
@@ -281,6 +573,7 @@ end;
 procedure TkktServerIndyForm.FormDestroy(Sender: TObject);
 begin
   UnbindLoggerUi;
+  StopKktInfoRefresh;
   FreeAndNil(HttpServer);
   FreeAndNil(FVariantPrint);
   FreeAndNil(FSettings);

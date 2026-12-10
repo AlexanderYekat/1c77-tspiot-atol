@@ -6,7 +6,7 @@ uses
   System.SysUtils, System.Variants, System.JSON, System.IniFiles,
   System.SyncObjs, System.NetEncoding, System.Generics.Collections,
   System.Classes, System.DateUtils, Winapi.Windows, Winapi.ActiveX,
-  ComObj, uKktLog, uFormSettings;
+  ComObj, uKktLog, uFormSettings, uFiscalJournal;
 
 type
   TCheckMarkTaskEntry = class
@@ -31,7 +31,7 @@ type
     TimeStr: string;
     Inst: string;
     Version: string;
-    CheckedAt: TDateTime;
+    CheckedAt: UInt64;
   end;
 
   TVariantPrint = class
@@ -43,9 +43,12 @@ type
     FMarkTasksLock: TCriticalSection;
     FMarkTasks: TObjectDictionary<string, TCheckMarkTaskEntry>;
     FMarkCache: TDictionary<string, TMarkCacheEntry>; // кэш ККТ+РР в рамках текущего чека
+    FMarkBasket: string;
+    FFiscalJournal: TFiscalJournal;
     FConnected: Boolean;       // текущее состояние соединения, как мы его понимаем
     FEmulation: Boolean;
     FTestReceiptMode: Boolean; // тестовый режим: cancelReceipt вместо фискализации
+    FAutoDisconnect: Boolean;  // close() после команды — не держать COM/USB порт
 
     FEmulatedSerial: string;
     FEmulatedInn: string;
@@ -53,6 +56,9 @@ type
     FEmulatedFnNumber: string;
     FEmulatedCheckNumber: Integer;
     FEmulatedSessionNumber: Integer;
+    FEmulatedDocumentNumber: Integer;
+    FEmulatedShiftOpen: Boolean;
+    FEmulatedCash: Currency;
 
     // STA-поток для AddIn.Fptr10: Indy и async-задачи вызывают COM не из main thread
     FFrThread: TThread;
@@ -70,6 +76,7 @@ type
     function EnsureFRConnected: Boolean;
     procedure DoDisconnect;
     function CheckLinkAlive: Boolean;
+    function ReceiptIsOpen: Boolean;
     function ReadSerialNumber: string;
     function FRObjectReady: Boolean;
 
@@ -96,7 +103,7 @@ type
     function PrintNonFiscalFromRequest(Req: TJSONObject): string;
     function ExtractItemInfoCheckResult(const ValidationJson: string): TJSONObject;
     function DefaultItemInfoCheckResult(Accepted: Boolean): TJSONObject;
-    function ExtractCheckNumberFromAtolResponse(const ResponseJson: string): Integer;
+    function PrintCheckResult(const ResponseJson, SerialNumber: string): string;
 
     procedure AfterCommand(Req: TJSONObject);
 
@@ -105,8 +112,7 @@ type
     function GetCashierName(Req: TJSONObject): string;
     function GetCashierInn(Req: TJSONObject): string;
     procedure ClearStuckOpenDocument(const Context: string);
-    function DoOpenSession(const CashierName: string;
-      const CashierInn: string = ''): Integer;
+    function DoOpenSession(const CashierName, CashierInn: string): string;
     procedure EnsureSessionOpen(const CashierName: string;
       const CashierInn: string = '');
     procedure EnsureReadyForXReport;
@@ -163,6 +169,8 @@ type
     procedure UpdateMarkCacheFromMarkObj(const MarkDecoded: string;
       ReturnCheck: Boolean; MarkObj: TJSONObject);
     procedure ClearMarkCache;
+    procedure SelectMarkBasket(Req: TJSONObject);
+    function ApplyReceiptPermissions(Req: TJSONObject): TJSONArray;
     function MarkObjFromCacheEntry(const Entry: TMarkCacheEntry): TJSONObject;
     function PermissionObjFromCacheEntry(const Entry: TMarkCacheEntry): TJSONObject;
 
@@ -181,9 +189,12 @@ type
 
     function KktInfoJson: string;
     function KktConnectionStatusJson: string;
+    function KktFiscalStatusJson: string;
     function PrintCheckJson(const Body: string): string;
+    function ReceiptStatusJson(const ReceiptId: string): string;
     function CloseShiftJson(const Body: string): string;
     function XReportJson(const Body: string = ''): string;
+    function CashMovementJson(const Body: string; CashIn: Boolean): string;
     function OpenShiftJson(const Body: string = ''): string;
     function CancelCheckJson(const Body: string = ''): string;
     function DisconnectJson: string;
@@ -199,7 +210,11 @@ type
 implementation
 
 uses
-  IdHTTP;
+  IdHTTP, System.Hash, uAtolDeviceInfo;
+
+type
+  // Только отказ проверки смены ДО передачи нового чека в АТОЛ.
+  EShiftExpired = class(Exception);
 
 const
   PERMISSION_FMU_HOST = 'localhost';
@@ -221,6 +236,7 @@ const
   // Проверка марок (как ТаймаутПроверкиМарки / ретраи ТС ПИоТ в BSL)
   ATOL_MARK_DEFAULT_TIMEOUT_SEC = 15;
   ATOL_MARK_POLL_INTERVAL_MS = 1000;
+  MARK_DECISION_VALID_MS = 60000;
   ATOL_MARK_TSPIOT_WAIT_MS = 5000;
   ATOL_MARK_MAX_TSPIOT_RETRIES = 3;
 
@@ -305,6 +321,12 @@ begin
   Result := '{"result":0,"description":"' + JsonEscape(Msg) + '"}';
 end;
 
+function JsonShiftExpired(const Msg: string): string;
+begin
+  Result := '{"result":0,"description":"' + JsonEscape(Msg) +
+    '","errorCode":"SHIFT_EXPIRED","fiscalizationStarted":false}';
+end;
+
 function JsonBodyPreview(const Body: string; MaxLen: Integer = 300): string;
 begin
   Result := Body;
@@ -374,6 +396,14 @@ begin
   Result := StrToFloatDef(S, Def, FS);
 end;
 
+function CloneJsonValue(V: TJSONValue): TJSONValue;
+begin
+  Result := nil;
+  if V = nil then
+    Exit;
+  Result := TJSONObject.ParseJSONValue(V.ToJSON);
+end;
+
 /// <summary>СНО клиента → код taxationType АТОЛ.</summary>
 function NormalizeAtolTaxationType(const S: string): string;
 var
@@ -402,9 +432,7 @@ begin
   T := LowerCase(Trim(S));
   if (T = '') or (T = 'без ндс') or (T = 'безндс') then
     Result := 'none'
-  else if (T = '20%') or (T = '20') then
-    Result := 'vat20'
-  else if (T = '22%') or (T = '22') then
+  else if (T = '22%') or (T = '22') or (T = '20%') or (T = '20') or (T = 'vat20') then
     Result := 'vat22'
   else if (T = '10%') or (T = '10') then
     Result := 'vat10'
@@ -414,6 +442,15 @@ begin
     Result := 'vat7'
   else if (T = '0%') or (T = '0') then
     Result := 'vat0'
+  else if (T = 'vat105') or (T = '5/105%') or (T = '5/105') then
+    Result := 'vat105'
+  else if (T = 'vat107') or (T = '7/107%') or (T = '7/107') then
+    Result := 'vat107'
+  else if (T = 'vat110') or (T = '10/110%') or (T = '10/110') then
+    Result := 'vat110'
+  else if (T = 'vat122') or (T = '22/122%') or (T = '22/122') or
+          (T = 'vat120') or (T = '20/120%') or (T = '20/120') then
+    Result := 'vat122'
   else
     Result := T;
 end;
@@ -507,6 +544,7 @@ constructor TVariantPrint.Create(ASettings: TCustomIniFile);
 begin
   inherited Create;
   FSettings := ASettings;
+  FFiscalJournal := TFiscalJournal.Create(ASettings.FileName);
   FLock := TCriticalSection.Create;
   FMarkTasksLock := TCriticalSection.Create;
   FMarkTasks := TObjectDictionary<string, TCheckMarkTaskEntry>.Create([doOwnsValues]);
@@ -524,21 +562,27 @@ begin
 
   FEmulation := FSettings.ReadBool('KKT', 'Emulation', False);
   FTestReceiptMode := FSettings.ReadBool('KKT', 'TestReceiptMode', False);
+  FAutoDisconnect := FSettings.ReadBool('KKT', 'AutoDisconnect', DefaultAutoDisconnect);
   FEmulatedSerial := FSettings.ReadString('KKT', 'EmulatedSerial', '0000000000000001');
   FEmulatedInn := FSettings.ReadString('KKT', 'EmulatedInn', '1234567890');
   FEmulatedRegNumber := FSettings.ReadString('KKT', 'EmulatedRegNumber', '1234567111890');
   FEmulatedFnNumber := FSettings.ReadString('KKT', 'EmulatedFnNumber', '9999078900000001');
   FEmulatedCheckNumber := FSettings.ReadInteger('KKT', 'EmulatedCheckNumber', 0);
   FEmulatedSessionNumber := FSettings.ReadInteger('KKT', 'EmulatedSessionNumber', 0);
-
-  StartFrComThread;
+  FEmulatedDocumentNumber := FSettings.ReadInteger('KKT', 'EmulatedDocumentNumber', FEmulatedCheckNumber);
+  FEmulatedCash := FSettings.ReadInteger('KKT', 'EmulatedCashKopecks', 0) / 100;
 
   if FEmulation then
-    FLog.LogInfo('Режим эмуляции ККТ включён — ошибки драйвера логируются, ответ API = OK')
+    FLog.LogInfo('Режим эмуляции ККТ включён')
   else
+  begin
+    StartFrComThread;
     FLog.LogInfo('Боевой режим ККТ (АТОЛ Fptr10)');
+  end;
   if FTestReceiptMode then
     FLog.LogInfo('Тестовый режим чека: вместо фискализации будет cancelReceipt');
+  if FAutoDisconnect then
+    FLog.LogInfo('Автоотключение от ККТ: порт освобождается после команды');
 end;
 
 destructor TVariantPrint.Destroy;
@@ -561,6 +605,7 @@ begin
     FMarkTasksLock.Free;
   end;
   FMarkCache.Free;
+  FFiscalJournal.Free;
   FLog.Free;
   FLock.Free;
   inherited;
@@ -621,6 +666,8 @@ procedure TVariantPrint.ExecOnFrThread(const Proc: TProc);
 begin
   if not Assigned(Proc) then
     Exit;
+  if FFrThread = nil then
+    raise Exception.Create('STA-поток драйвера ККТ недоступен');
   if GetCurrentThreadId = FFrThreadId then
   begin
     Proc();
@@ -640,8 +687,6 @@ function TVariantPrint.ReadSerialNumber: string;
 var
   Local, Resp, ErrDesc: string;
   ErrCode: Integer;
-  V: TJSONValue;
-  Root: TJSONObject;
 begin
   Result := '';
   if FEmulation then
@@ -666,23 +711,9 @@ begin
   if Result <> '' then
     Exit;
 
-  // АТОЛ Fptr10: серийный номер через getDeviceInfo
+  // Общий разбор для /info и /print-check, включая вложенный deviceInfo.
   if ProcessJsonAtol('{"type":"getDeviceInfo"}', 'getDeviceInfo', Resp, ErrCode, ErrDesc) then
-  begin
-    V := TJSONObject.ParseJSONValue(Resp);
-    if V <> nil then
-    try
-      if V is TJSONObject then
-      begin
-        Root := TJSONObject(V);
-        Result := Trim(JStr(Root, 'serial'));
-        if Result = '' then
-          Result := Trim(JStr(Root, 'serialNumber'));
-      end;
-    finally
-      V.Free;
-    end;
-  end;
+    Result := ExtractAtolSerialNumber(Resp);
 end;
 
 function TVariantPrint.FRObjectReady: Boolean;
@@ -782,6 +813,13 @@ begin
 
   FLog.LogDebug(Format('[ATOL] %s REQUEST: %s', [Stage, JsonText]));
 
+  if FEmulation then
+  begin
+    ResponseJson := MockAtolJsonResponse(JsonText);
+    FLog.LogDebug(Format('[ATOL] %s RESPONSE (emu): %s', [Stage, ResponseJson]));
+    Exit(True);
+  end;
+
   LocalResp := '';
   LocalCode := 0;
   LocalDesc := '';
@@ -790,66 +828,28 @@ begin
   ExecOnFrThread(procedure
   begin
     if not FRObjectReady then
-    begin
-      if FEmulation then
-      begin
-        LocalCode := 0;
-        LocalDesc := '';
-        LocalResp := '{}';
-        Exit;
-      end;
       raise Exception.Create(Stage + ': объект драйвера АТОЛ недоступен');
-    end;
 
     try
-      try
-        ParamJson := Integer(ovObject.LIBFPTR_PARAM_JSON_DATA);
-      except
-        ParamJson := ATOL_PARAM_JSON_DATA;
-      end;
-
-      ovObject.setParam(ParamJson, JsonText);
-      ExecCode := Integer(ovObject.processJson);
-      LocalCode := AtolErrorCode;
-      LocalDesc := AtolErrorDescription;
-      try
-        LocalResp := VarToStr(ovObject.getParamString(ParamJson));
-      except
-        LocalResp := '';
-      end;
+      ParamJson := Integer(ovObject.LIBFPTR_PARAM_JSON_DATA);
     except
-      on E: Exception do
-      begin
-        if FEmulation then
-        begin
-          FLog.LogError(Format('[ATOL] %s ERROR (IGNORED): %s', [Stage, E.Message]));
-          LocalCode := 0;
-          LocalDesc := '';
-          LocalResp := '{}';
-          Exit;
-        end;
-        raise;
-      end;
+      ParamJson := ATOL_PARAM_JSON_DATA;
+    end;
+
+    ovObject.setParam(ParamJson, JsonText);
+    ExecCode := Integer(ovObject.processJson);
+    LocalCode := AtolErrorCode;
+    LocalDesc := AtolErrorDescription;
+    try
+      LocalResp := VarToStr(ovObject.getParamString(ParamJson));
+    except
+      LocalResp := '';
     end;
   end);
 
   ResponseJson := LocalResp;
   ErrorCode := LocalCode;
   ErrorDescription := LocalDesc;
-
-  if FEmulation then
-  begin
-    if (ExecCode <> 0) or (LocalCode <> 0) then
-      FLog.LogError(Format('[ATOL] %s ERROR (IGNORED): code=%d %s resp=%s',
-        [Stage, LocalCode, LocalDesc, LocalResp]));
-    // В эмуляции для бизнес-логики всегда отдаём мок ответа АТОЛ (как в BSL)
-    ResponseJson := MockAtolJsonResponse(JsonText);
-    ErrorCode := 0;
-    ErrorDescription := '';
-    Result := True;
-    FLog.LogDebug(Format('[ATOL] %s RESPONSE (emu): %s', [Stage, ResponseJson]));
-    Exit;
-  end;
 
   if (ExecCode <> 0) or (LocalCode <> 0) then
   begin
@@ -904,6 +904,11 @@ var
   ErrDesc, ConnType: string;
   OpenOk: Boolean;
 begin
+  if FEmulation then
+  begin
+    FConnected := True;
+    Exit(True);
+  end;
   if FConnected and CheckLinkAlive then
   begin
     Result := True;
@@ -928,12 +933,6 @@ begin
       on E: Exception do
       begin
         FLog.LogError('[ATOL] CreateOleObject: ' + E.Message);
-        if FEmulation then
-        begin
-          FConnected := True;
-          Result := True;
-          Exit;
-        end;
         raise Exception.Create('Драйвер АТОЛ v10 не установлен: ' + E.Message);
       end;
     end;
@@ -970,12 +969,6 @@ begin
     on E: Exception do
     begin
       FLog.LogError('[ATOL] open: ' + E.Message);
-      if FEmulation then
-      begin
-        FConnected := True;
-        Result := True;
-        Exit;
-      end;
       raise;
     end;
   end;
@@ -985,12 +978,6 @@ begin
     if ErrDesc = '' then
       ErrDesc := Format('open failed (code=%d, errorCode=%d)', [OpenCode, ErrCode]);
     FLog.LogError('[ATOL] open: ' + ErrDesc);
-    if FEmulation then
-    begin
-      FConnected := True;
-      Result := True;
-      Exit;
-    end;
     raise Exception.Create(ErrDesc);
   end;
 
@@ -1025,7 +1012,7 @@ end;
 
 procedure TVariantPrint.AfterCommand(Req: TJSONObject);
 begin
-  if (Req <> nil) and JBool(Req, 'disconnect', False) then
+  if ((Req <> nil) and JBool(Req, 'disconnect', False)) or FAutoDisconnect then
     DoDisconnect;
 end;
 
@@ -1092,7 +1079,7 @@ begin
     IpAddress := FSettings.ReadString('FRCash', 'IpAddress', '');
     IpPort := FSettings.ReadInteger('FRCash', 'IpPort', DefaultIpPort);
     RemoteAddr := FSettings.ReadString('FRCash', 'RemoteServerAddr', '');
-    HttpPort := FSettings.ReadInteger('HttpServer', 'Port', DefaultHttpPort);
+    HttpPort := TFormSettings.GetHttpPort(FSettings);
     Cashier := FSettings.ReadString('FRCash', 'CashierName', DefaultCashierName);
     Connected := CheckLinkAlive;
 
@@ -1106,7 +1093,8 @@ begin
       '"cashierName":"' + JsonEscape(Cashier) + '",' +
       '"httpPort":' + IntToStr(HttpPort) + ',' +
       '"emulation":' + BoolToStr(FEmulation, True).ToLower + ',' +
-      '"testReceiptMode":' + BoolToStr(FTestReceiptMode, True).ToLower);
+      '"testReceiptMode":' + BoolToStr(FTestReceiptMode, True).ToLower + ',' +
+      '"autoDisconnect":' + BoolToStr(FAutoDisconnect, True).ToLower);
   finally
     FLock.Leave;
   end;
@@ -1116,9 +1104,75 @@ end;
  /info — реквизиты ККТ через JSON АТОЛ (getDeviceInfo / getFnInfo / getRegistrationInfo)
 -------------------------------------------------------------------------------}
 
+function TVariantPrint.ReceiptIsOpen: Boolean;
+var
+  Opened: Boolean;
+begin
+  Opened := False;
+  if not FEmulation then
+    ExecOnFrThread(procedure
+    begin
+      ovObject.setParam(Integer(ovObject.LIBFPTR_PARAM_DATA_TYPE), Integer(ovObject.LIBFPTR_DT_STATUS));
+      if Integer(ovObject.queryData) <> 0 then
+        raise Exception.Create(AtolErrorDescription);
+      Opened := Integer(ovObject.getParamInt(Integer(ovObject.LIBFPTR_PARAM_RECEIPT_TYPE))) <>
+        Integer(ovObject.LIBFPTR_RT_CLOSED);
+    end);
+  Result := Opened;
+end;
+
+function TVariantPrint.KktFiscalStatusJson: string;
+var
+  Opened, Expired, ReceiptOpen: Boolean;
+  ShiftNumber, ErrCode: Integer;
+  State, Resp, ErrDesc: string;
+  Root, Status: TJSONObject;
+begin
+  FLock.Enter;
+  try
+    try
+      EnsureFRConnected;
+      QueryShiftStatus(Opened, Expired, ShiftNumber);
+      if Expired then
+        State := 'expired'
+      else if Opened then
+        State := 'opened'
+      else
+        State := 'closed';
+
+      ReceiptOpen := ReceiptIsOpen;
+
+      if not ProcessJsonAtol('{"type":"getFnStatus"}', 'getFnStatus', Resp, ErrCode, ErrDesc) then
+        raise Exception.Create(ErrDesc);
+      Root := ParseJsonObjectOrRaise(Resp, 'getFnStatus', FLog);
+      try
+        Status := Root.GetValue('fnStatus') as TJSONObject;
+        if (Status = nil) or (Status.GetValue('fiscalDocumentNumber') = nil) or
+          (Status.GetValue('fiscalReceiptNumber') = nil) then
+          raise Exception.Create('АТОЛ не вернул счетчики ФН');
+        Result := JsonOk(Format(
+          '"shiftState":"%s","shiftNumber":%d,"fiscalDocumentNumber":%d,' +
+          '"fiscalReceiptNumber":%d,"receiptOpen":%s',
+          [State, ShiftNumber, JInt(Status, 'fiscalDocumentNumber'),
+           JInt(Status, 'fiscalReceiptNumber'), LowerCase(BoolToStr(ReceiptOpen, True))]));
+      finally
+        Root.Free;
+      end;
+    except
+      on E: Exception do
+      begin
+        FLog.LogError('KktFiscalStatusJson: ' + E.Message);
+        Result := JsonError(E.Message);
+      end;
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
 function TVariantPrint.KktInfoJson: string;
 var
-  SerialNumber, KKTRegistrationNumber, Inn, FnNumber: string;
+  SerialNumber, KKTRegistrationNumber, Inn, FnNumber, OrganizationName: string;
   Resp, ErrDesc: string;
   ErrCode: Integer;
   V: TJSONValue;
@@ -1147,32 +1201,12 @@ begin
 
       SerialNumber := '';
       Inn := '';
+      OrganizationName := '';
       KKTRegistrationNumber := '';
       FnNumber := '';
 
       // Серийный номер ККТ
       SerialNumber := ReadSerialNumber;
-      if (SerialNumber = '') and
-        ProcessJsonAtol('{"type":"getDeviceInfo"}', 'getDeviceInfo', Resp, ErrCode, ErrDesc) then
-      begin
-        V := TJSONObject.ParseJSONValue(Resp);
-        if V <> nil then
-        try
-          if V is TJSONObject then
-          begin
-            Root := TJSONObject(V);
-            SerialNumber := Trim(JStr(Root, 'serial'));
-            if SerialNumber = '' then
-              SerialNumber := Trim(JStr(Root, 'serialNumber'));
-            if SerialNumber = '' then
-              SerialNumber := NestedStr(Root, 'deviceInfo', 'serial');
-            if SerialNumber = '' then
-              SerialNumber := NestedStr(Root, 'deviceInfo', 'serialNumber');
-          end;
-        finally
-          V.Free;
-        end;
-      end;
 
       // ФН
       if ProcessJsonAtol('{"type":"getFnInfo"}', 'getFnInfo', Resp, ErrCode, ErrDesc) then
@@ -1210,6 +1244,7 @@ begin
             Device := Root.GetValue('device') as TJSONObject;
             if Org <> nil then
             begin
+              OrganizationName := Trim(JStr(Org, 'name'));
               Inn := Trim(JStr(Org, 'vatin'));
               if Inn = '' then
                 Inn := Trim(JStr(Org, 'inn'));
@@ -1218,6 +1253,8 @@ begin
               Inn := Trim(JStr(Root, 'vatin'));
             if Inn = '' then
               Inn := Trim(JStr(Root, 'inn'));
+            if OrganizationName = '' then
+              OrganizationName := Trim(JStr(Root, 'organizationName'));
 
             if Device <> nil then
             begin
@@ -1239,6 +1276,8 @@ begin
           SerialNumber := FEmulatedSerial;
         if Inn = '' then
           Inn := FEmulatedInn;
+        if OrganizationName = '' then
+          OrganizationName := 'Эмуляция ККТ';
         if KKTRegistrationNumber = '' then
           KKTRegistrationNumber := FEmulatedRegNumber;
         if FnNumber = '' then
@@ -1248,6 +1287,7 @@ begin
       Result := JsonOk(
         '"serialNumber":"' + JsonEscape(SerialNumber) + '",' +
         '"inn":"'       + JsonEscape(Inn) + '",' +
+        '"organizationName":"' + JsonEscape(OrganizationName) + '",' +
         '"regNumber":"' + JsonEscape(KKTRegistrationNumber) + '",' +
         '"fnNumber":"'  + JsonEscape(FnNumber) + '",' +
         '"connected":'  + BoolToStr(FConnected, True).ToLower + ',' +
@@ -1260,6 +1300,7 @@ begin
           Result := JsonOk(
             '"serialNumber":"' + JsonEscape(FEmulatedSerial) + '",' +
             '"inn":"' + JsonEscape(FEmulatedInn) + '",' +
+            '"organizationName":"' + JsonEscape('Эмуляция ККТ') + '",' +
             '"regNumber":"' + JsonEscape(FEmulatedRegNumber) + '",' +
             '"fnNumber":"' + JsonEscape(FEmulatedFnNumber) + '",' +
             '"connected":true,' +
@@ -1268,6 +1309,7 @@ begin
           Result := JsonError(E.Message);
       end;
     end;
+    AfterCommand(nil);
   finally
     FLock.Leave;
   end;
@@ -1289,6 +1331,8 @@ begin
   if MarkDecoded = '' then
     Exit;
   Result := FMarkCache.TryGetValue(MarkCacheKey(MarkDecoded, ReturnCheck), Entry);
+  if Result and (FMarkBasket <> '') then
+    Result := GetTickCount64 - Entry.CheckedAt < MARK_DECISION_VALID_MS;
 end;
 
 function TVariantPrint.IsMarkFullyOk(const MarkDecoded: string; ReturnCheck,
@@ -1335,7 +1379,7 @@ begin
   Entry.KktWarning := KktWarning;
   if KktValidationJson <> '' then
     Entry.KktValidationJson := KktValidationJson;
-  Entry.CheckedAt := Now;
+  if not Entry.RrChecked then Entry.CheckedAt := GetTickCount64;
   FMarkCache.AddOrSetValue(Key, Entry);
   FLog.LogInfo(Format('Кэш марки ККТ: accepted=%s code=%d warn=%s len=%d return=%s',
     [BoolToStr(KktAccepted, True), KktResultCode, KktWarning, Length(MarkDecoded),
@@ -1354,6 +1398,8 @@ begin
   Key := MarkCacheKey(MarkDecoded, ReturnCheck);
   if not FMarkCache.TryGetValue(Key, Entry) then
     Entry := Default(TMarkCacheEntry);
+  if not Entry.RrChecked or (Entry.Uuid <> Uuid) or (Entry.TimeStr <> TimeStr) then
+    Entry.CheckedAt := GetTickCount64;
   Entry.RrChecked := True;
   Entry.RrAccepted := RrAccepted;
   Entry.RrCode := RrCode;
@@ -1362,7 +1408,6 @@ begin
   Entry.TimeStr := TimeStr;
   Entry.Inst := Inst;
   Entry.Version := Version;
-  Entry.CheckedAt := Now;
   FMarkCache.AddOrSetValue(Key, Entry);
   FLog.LogInfo(Format('Кэш марки РР: accepted=%s code=%d uuid=%s len=%d',
     [BoolToStr(RrAccepted, True), RrCode, Uuid, Length(MarkDecoded)]));
@@ -1404,6 +1449,7 @@ end;
 
 procedure TVariantPrint.ClearMarkCache;
 begin
+  FMarkBasket := '';
   if FMarkCache.Count > 0 then
   begin
     FLog.LogInfo('Сброс кэша марок (' + IntToStr(FMarkCache.Count) + ')');
@@ -1661,28 +1707,54 @@ var
   V: TJSONValue;
   O: TJSONObject;
   TaskType: string;
-  ShiftNo: Integer;
+  ShiftNo, I: Integer;
+  Payments: TJSONArray;
+  Payment: TJSONObject;
+  CashChange: Currency;
 begin
   TaskType := '';
+  CashChange := 0;
   V := TJSONObject.ParseJSONValue(JsonRequest);
   try
     if V is TJSONObject then
     begin
       O := TJSONObject(V);
       TaskType := LowerCase(Trim(JStr(O, 'type')));
+      if (TaskType = 'cashin') or (TaskType = 'cashout') then
+        CashChange := JFloat(O, 'cashSum')
+      else if (TaskType = 'sell') or (TaskType = 'sellreturn') then
+      begin
+        Payments := O.GetValue('payments') as TJSONArray;
+        if Payments <> nil then
+          for I := 0 to Payments.Count - 1 do
+          begin
+            Payment := Payments.Items[I] as TJSONObject;
+            if SameText(JStr(Payment, 'type'), 'cash') then
+              CashChange := CashChange + JFloat(Payment, 'sum');
+          end;
+      end;
+      if (TaskType = 'cashout') or (TaskType = 'sellreturn') then
+        CashChange := -CashChange;
+      if FEmulatedCash + CashChange < 0 then
+        raise Exception.Create('Недостаточно наличных в кассе эмулятора.');
+      FEmulatedCash := FEmulatedCash + CashChange;
     end;
   finally
     V.Free;
   end;
 
   ShiftNo := FEmulatedSessionNumber;
-  if ShiftNo <= 0 then
-    ShiftNo := 1;
 
   if TaskType = 'getshiftstatus' then
-    Result := Format(
-      '{"shiftStatus":{"state":"closed","number":%d,"documentsCount":0}}',
-      [ShiftNo])
+  begin
+    if FEmulatedShiftOpen then
+      Result := Format('{"shiftStatus":{"state":"opened","number":%d}}', [ShiftNo])
+    else
+      Result := Format('{"shiftStatus":{"state":"closed","number":%d}}', [ShiftNo]);
+  end
+  else if TaskType = 'getfnstatus' then
+    Result := Format('{"fnStatus":{"fiscalDocumentNumber":%d,"fiscalReceiptNumber":%d}}',
+      [FEmulatedDocumentNumber, FEmulatedCheckNumber])
   else if TaskType = 'getdeviceinfo' then
     Result := Format(
       '{"deviceInfo":{"serial":"%s","modelName":"ATOL Emulation","firmwareVersion":"0.0"},' +
@@ -1700,11 +1772,24 @@ begin
       [JsonEscape(FEmulatedInn), JsonEscape(FEmulatedRegNumber),
        JsonEscape(FEmulatedFnNumber), JsonEscape(FEmulatedRegNumber)])
   else if (TaskType = 'openshift') or (TaskType = 'closeshift') then
+  begin
+    if TaskType = 'openshift' then
+    begin
+      Inc(FEmulatedSessionNumber);
+      FEmulatedCheckNumber := 0;
+      FEmulatedShiftOpen := True;
+    end
+    else
+      FEmulatedShiftOpen := False;
+    Inc(FEmulatedDocumentNumber);
     Result := Format(
-      '{"fiscalParams":{"shiftNumber":%d,"fiscalDocumentNumber":1,' +
-      '"fiscalDocumentDateTime":"2026-08-03T12:00:00+05:00",' +
-      '"fnNumber":"%s","registrationNumber":"%s"}}',
-      [ShiftNo, JsonEscape(FEmulatedFnNumber), JsonEscape(FEmulatedRegNumber)])
+      '{"fiscalParams":{"shiftNumber":%d,"fiscalDocumentNumber":%d,' +
+      '"fiscalDocumentSign":"%d","fiscalDocumentDateTime":"%s","fnNumber":"%s","registrationNumber":"%s"}}',
+      [FEmulatedSessionNumber, FEmulatedDocumentNumber, FEmulatedDocumentNumber, DateToISO8601(Now, False),
+       JsonEscape(FEmulatedFnNumber), JsonEscape(FEmulatedRegNumber)]);
+  end
+  else if (TaskType = 'cashin') or (TaskType = 'cashout') then
+    Result := '{"counters":{"cashSum":' + CurrToStr(FEmulatedCash, TFormatSettings.Invariant) + '}}'
   else if TaskType = 'reportx' then
     Result := '{}'
   else if TaskType = 'continueprint' then
@@ -1734,13 +1819,13 @@ begin
   else if (TaskType = 'sell') or (TaskType = 'sellreturn') then
   begin
     Inc(FEmulatedCheckNumber);
+    Inc(FEmulatedDocumentNumber);
     Result := Format(
       '{"fiscalParams":{"fiscalDocumentNumber":%d,"fiscalReceiptNumber":%d,' +
-      '"shiftNumber":%d,"fiscalDocumentDateTime":"2026-08-03T12:00:00+05:00",' +
-      '"fnNumber":"%s","registrationNumber":"%s","receiptsCount":%d}}',
-      [FEmulatedCheckNumber, FEmulatedCheckNumber, ShiftNo,
-       JsonEscape(FEmulatedFnNumber), JsonEscape(FEmulatedRegNumber),
-       FEmulatedCheckNumber]);
+      '"shiftNumber":%d,"fiscalDocumentDateTime":"%s","fiscalDocumentSign":"%d",' +
+      '"fnNumber":"%s","registrationNumber":"%s","fnsUrl":"www.nalog.gov.ru"}}',
+      [FEmulatedDocumentNumber, FEmulatedCheckNumber, ShiftNo, DateToISO8601(Now, False),
+       FEmulatedDocumentNumber, JsonEscape(FEmulatedFnNumber), JsonEscape(FEmulatedRegNumber)]);
   end
   else if TaskType = 'nonfiscal' then
     Result := '{}'
@@ -1814,8 +1899,9 @@ begin
     begin
       Opened := True;
       Expired := True;
-    end;
-    // closed — Opened=False
+    end
+    else if State <> 'closed' then
+      raise Exception.Create('Неизвестное состояние смены АТОЛ: ' + State);
     Result := True;
     FLog.LogInfo(Format('getShiftStatus: state=%s number=%d',
       [State, ShiftNumber]));
@@ -1830,52 +1916,25 @@ var
   LocalCode: Integer;
   LocalDesc: string;
 begin
-  EnsureFRConnected;
+  if FEmulation then
+  begin
+    FLog.LogInfo('[ATOL] ' + Stage + ': cancelReceipt (emulation)');
+    Exit(True);
+  end;
 
+  EnsureFRConnected;
   LocalCode := 0;
   LocalDesc := '';
 
   ExecOnFrThread(procedure
   begin
     if not FRObjectReady then
-    begin
-      if FEmulation then
-      begin
-        LocalCode := 0;
-        LocalDesc := '';
-        Exit;
-      end;
       raise Exception.Create(Stage + ': объект драйвера АТОЛ недоступен');
-    end;
 
-    try
-      ovObject.cancelReceipt;
-      LocalCode := AtolErrorCode;
-      LocalDesc := AtolErrorDescription;
-    except
-      on E: Exception do
-      begin
-        if FEmulation then
-        begin
-          FLog.LogError(Format('[ATOL] %s ERROR (IGNORED): %s',
-            [Stage, E.Message]));
-          LocalCode := 0;
-          LocalDesc := '';
-          Exit;
-        end;
-        raise;
-      end;
-    end;
+    ovObject.cancelReceipt;
+    LocalCode := AtolErrorCode;
+    LocalDesc := AtolErrorDescription;
   end);
-
-  if FEmulation then
-  begin
-    if LocalCode <> 0 then
-      FLog.LogError(Format('[ATOL] %s ERROR (IGNORED): code=%d %s',
-        [Stage, LocalCode, LocalDesc]));
-    Result := True;
-    Exit;
-  end;
 
   if LocalCode <> 0 then
   begin
@@ -1939,30 +1998,28 @@ begin
   end;
 end;
 
-function TVariantPrint.ExtractCheckNumberFromAtolResponse(
-  const ResponseJson: string): Integer;
+function TVariantPrint.PrintCheckResult(const ResponseJson, SerialNumber: string): string;
 var
-  V: TJSONValue;
-  Root, FP: TJSONObject;
+  Root, FiscalParams, Warnings: TJSONObject;
+  CheckNumber: Integer;
+  Fields: string;
 begin
-  Result := 0;
-  if Trim(ResponseJson) = '' then
-    Exit;
-  V := TJSONObject.ParseJSONValue(ResponseJson);
-  if V = nil then
-    Exit;
+  Root := ParseJsonObjectOrRaise(ResponseJson, 'PrintCheckResult', FLog);
   try
-    if not (V is TJSONObject) then
-      Exit;
-    Root := TJSONObject(V);
-    FP := Root.GetValue('fiscalParams') as TJSONObject;
-    if FP = nil then
-      Exit;
-    Result := JInt(FP, 'fiscalReceiptNumber', 0);
-    if Result = 0 then
-      Result := JInt(FP, 'fiscalDocumentNumber', 0);
+    FiscalParams := Root.GetValue('fiscalParams') as TJSONObject;
+    Warnings := Root.GetValue('warnings') as TJSONObject;
+    CheckNumber := JInt(FiscalParams, 'fiscalDocumentNumber');
+    if CheckNumber = 0 then
+      CheckNumber := JInt(FiscalParams, 'fiscalReceiptNumber');
+    Fields := Format('"checkNumber":%d,"serialNumber":"%s"',
+      [CheckNumber, JsonEscape(SerialNumber)]);
+    if FiscalParams <> nil then
+      Fields := Fields + ',"fiscalParams":' + FiscalParams.ToJSON;
+    if JBool(Warnings, 'notPrinted') then
+      Fields := Fields + ',"printError":true';
+    Result := JsonOk(Fields);
   finally
-    V.Free;
+    Root.Free;
   end;
 end;
 
@@ -1982,7 +2039,8 @@ begin
   Inst := '';
   Version := '';
   Tag1262 := '030';
-  Tag1263 := '21.11.2023';
+  // АТОЛ JSON industryInfo.date: YYYY.MM.DD (не DD.MM.YYYY как тег ФФД 1263)
+  Tag1263 := '2023.11.21';
   Tag1264 := '1944';
 
   PermObj := Item.GetValue('permission') as TJSONObject;
@@ -2012,6 +2070,11 @@ begin
 
   if (UUID = '') or (TimeStr = '') then
     Exit;
+
+  // Клиент/ТЗ могут прислать tag1263 в формате ФФД DD.MM.YYYY — в JSON АТОЛ нужен YYYY.MM.DD
+  if (Length(Tag1263) = 10) and (Tag1263[3] = '.') and (Tag1263[6] = '.') then
+    Tag1263 := Copy(Tag1263, 7, 4) + '.' + Copy(Tag1263, 4, 2) + '.' +
+      Copy(Tag1263, 1, 2);
 
   Attr := 'UUID=' + UUID + '&Time=' + TimeStr;
   if Inst <> '' then
@@ -2073,6 +2136,7 @@ var
   Qty, Price, Amount: Double;
   Department: Integer;
   HasMark: Boolean;
+  Clone: TJSONValue;
 begin
   Result := nil;
   if Item = nil then
@@ -2129,6 +2193,14 @@ begin
   TaxOut.AddPair('type', TaxTypeStr);
   Result.AddPair('tax', TaxOut);
 
+  // Комиссионный товар: теги 1222/1171/1225/1226 через JSON АТОЛ
+  Clone := CloneJsonValue(Item.GetValue('agentInfo'));
+  if Clone <> nil then
+    Result.AddPair('agentInfo', Clone);
+  Clone := CloneJsonValue(Item.GetValue('supplierInfo'));
+  if Clone <> nil then
+    Result.AddPair('supplierInfo', Clone);
+
   if HasMark then
   begin
     if not ReturnCheck then
@@ -2167,12 +2239,16 @@ begin
       Sum := JFloat(Pay, 'sum', 0);
       if Sum <= 0 then
         Continue;
-      if PayType = 'cash' then
+      if (PayType = 'cash') or (PayType = '0') then
         PayType := 'cash'
-      else if PayType = 'electronically' then
+      else if (PayType = 'electronically') or (PayType = '1') then
         PayType := 'electronically'
-      else if PayType = 'credit' then
+      else if (PayType = 'prepaid') or (PayType = '2') then
+        PayType := 'prepaid'
+      else if (PayType = 'credit') or (PayType = '3') then
         PayType := 'credit'
+      else if (PayType = 'other') or (PayType = '4') then
+        PayType := 'other'
       else
       begin
         FLog.LogInfo('WARN: неизвестный тип оплаты "' + PayType + '" — пропуск');
@@ -2403,28 +2479,136 @@ begin
   AfterCommand(Req);
 end;
 
+function TVariantPrint.ReceiptStatusJson(const ReceiptId: string): string;
+var
+  Entry: TJSONObject;
+  State, JournalId: string;
+begin
+  FLock.Enter;
+  try
+    JournalId := FFiscalJournal.Identity;
+    Entry := FFiscalJournal.Lookup(ReceiptId);
+    try
+      State := 'absent';
+      if Assigned(Entry) then State := JStr(Entry, 'state');
+      Result := JsonOk('"journalId":"' + JournalId + '","state":"' + JsonEscape(State) + '"');
+    finally
+      Entry.Free;
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TVariantPrint.SelectMarkBasket(Req: TJSONObject);
+var
+  Basket, Resp, ErrDesc: string;
+  ErrCode: Integer;
+  Cached: TMarkCacheEntry;
+  Expired: Boolean;
+begin
+  Basket := JStr(Req, 'basketId');
+  if Basket = FMarkBasket then
+  begin
+    if Basket = '' then Exit;
+    Expired := False;
+    for Cached in FMarkCache.Values do
+      if GetTickCount64 - Cached.CheckedAt >= MARK_DECISION_VALID_MS then
+      begin
+        Expired := True;
+        Break;
+      end;
+    if not Expired then Exit;
+    FLog.LogInfo('Истёк срок проверки марки в корзине, очищаем буфер ККТ');
+  end;
+  if not ProcessJsonAtol(BuildAtolJsonClearMarkValidationResult,
+    'clearMarkingCodeValidationResult', Resp, ErrCode, ErrDesc) then
+    raise Exception.Create(ErrDesc);
+  ClearMarkCache;
+  FMarkBasket := Basket;
+end;
+
+function TVariantPrint.ApplyReceiptPermissions(Req: TJSONObject): TJSONArray;
+var
+  Value: TJSONValue;
+  Item, Decision: TJSONObject;
+  Cached: TMarkCacheEntry;
+  Mark, Decoded: string;
+begin
+  Result := TJSONArray.Create;
+  try
+    if GetReceiptReturnCheck(Req) then Exit;
+    for Value in Req.GetValue<TJSONArray>('items') do
+    begin
+      Item := Value as TJSONObject;
+      Mark := JStr(Item, 'mark');
+      if Mark = '' then Continue;
+      Decoded := DecodeMarkBase64(Mark);
+      if not IsMarkFullyOk(Decoded, False, True) then
+        raise Exception.Create('Нет действующего разрешения для марки оплаченного чека');
+      TryGetMarkFromCache(Decoded, False, Cached);
+      Item.RemovePair('permission').Free;
+      Item.AddPair('permission', PermissionObjFromCacheEntry(Cached));
+      Decision := TJSONObject.Create;
+      Result.AddElement(Decision);
+      Decision.AddPair('mark', Mark);
+      Decision.AddPair('uuid', Cached.Uuid);
+      Decision.AddPair('time', Cached.TimeStr);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
 function TVariantPrint.PrintCheckJson(const Body: string): string;
 var
   Req: TJSONObject;
   Items: TJSONArray;
-  CheckNumber: Integer;
-  CashierName, PreflightErr, AtolJson, Resp, ErrDesc, SerialNumber, Desc: string;
+  CashierName, PreflightErr, AtolJson, Resp, ErrDesc, Desc: string;
+  ReceiptId, Digest, KktSerial: string;
+  Entry, Reply: TJSONObject;
+  Decisions: TJSONArray;
+  Marks: TArray<string>;
   ErrCode: Integer;
   IsNonFiscal: Boolean;
 begin
+  Req := nil;
+  Decisions := nil;
   FLock.Enter;
   try
     Result := JsonError('Unknown error');
-    Req := nil;
     IsNonFiscal := False;
+    ReceiptId := '';
     try
       FLog.LogInfo('PrintCheckJson begin');
-      EnsureFRConnected;
 
       Req := ParseJsonObjectOrRaise(Body, 'PrintCheckJson', FLog);
       IsNonFiscal := SameText(Trim(JStr(Req, 'type')), 'nonFiscal');
 
       // Слип / нефискальный документ АТОЛ (как ПечатьСлипаЧерезВнешнююПрограмму в 1С)
+      ReceiptId := JStr(Req, 'receiptId');
+      if ReceiptId <> '' then
+      begin
+        if IsNonFiscal or (JStr(Req, 'journalId') <> FFiscalJournal.Identity) then
+          raise Exception.Create('Неверный журнал или вид фискального запроса');
+        Digest := THashSHA2.GetHashString(Body);
+        Entry := FFiscalJournal.Lookup(ReceiptId);
+        try
+          if Assigned(Entry) then
+          begin
+            if JStr(Entry, 'digest') <> Digest then
+              raise Exception.Create('Состав чека с этим идентификатором изменился');
+            if (JStr(Entry, 'state') <> 'completed') or not (Entry.GetValue('reply') is TJSONObject) then
+              raise Exception.Create('Исход передачи в ККТ неизвестен. Требуется сверка с ФН.');
+            FLog.LogInfo('Возврат сохранённого ФД receiptId=' + ReceiptId);
+            Exit(Entry.GetValue('reply').ToJSON);
+          end;
+        finally
+          Entry.Free;
+        end;
+      end;
+      EnsureFRConnected;
       if IsNonFiscal then
       begin
         Result := PrintNonFiscalFromRequest(Req);
@@ -2438,30 +2622,32 @@ begin
       if Items = nil then
         raise Exception.Create('items is empty');
 
+      CollectMarksFromReceiptItems(Req, Marks);
+      if Length(Marks) > 0 then SelectMarkBasket(Req);
       PreflightErr := EnsureMarksReadyForPrint(Req);
       if PreflightErr <> '' then
       begin
         Result := PreflightErr;
+        if ReceiptId <> '' then ClearMarkCache;
         FLog.LogError('PrintCheckJson: pre-flight — марки не прошли, чек не открываем');
-        // кэш не сбрасываем — результаты проверки уже известны
       end
       else
       begin
+        if ReceiptId <> '' then Decisions := ApplyReceiptPermissions(Req);
         AtolJson := BuildAtolReceiptJson(Req);
         FLog.LogInfo('PrintCheckJson ATOL JSON: ' +
           JsonBodyPreviewPlain(AtolJson, 800));
 
-        if FTestReceiptMode and (not FEmulation) then
+        if FTestReceiptMode then
         begin
           // Как «НеПробиватьЧек» в BSL: марки проверены, processJson(sell) не вызываем
           FLog.LogInfo('Тестовый режим: processJson(sell) пропущен, cancelReceipt');
           CancelReceiptAtol('testReceiptMode cancelReceipt', True);
-          SerialNumber := ReadSerialNumber;
           Desc := 'Проверки пройдены. Чек не пробит (тестовый режим). Выполнена отмена чека.';
           Result :=
             '{"result":1,"description":"' + JsonEscape(Desc) + '",' +
             '"checkNumber":0,' +
-            '"serialNumber":"' + JsonEscape(SerialNumber) + '",' +
+            '"serialNumber":"' + JsonEscape(ReadSerialNumber) + '",' +
             '"testReceipt":true}';
           FLog.LogInfo('PrintCheckJson testReceiptMode OK');
           ClearMarkCache;
@@ -2469,53 +2655,45 @@ begin
         end
         else
         begin
+          KktSerial := ReadSerialNumber;
+          if ReceiptId <> '' then FFiscalJournal.BeginFiscalization(ReceiptId, Digest);
           if not ProcessJsonAtol(AtolJson, 'sell/sellReturn', Resp, ErrCode, ErrDesc) then
             raise Exception.Create(ErrDesc);
 
-          CheckNumber := ExtractCheckNumberFromAtolResponse(Resp);
-          if (CheckNumber = 0) and FEmulation then
-            CheckNumber := FEmulatedCheckNumber;
-
-          SerialNumber := ReadSerialNumber;
-
-          Result := JsonOk(
-            '"checkNumber":' + IntToStr(CheckNumber) + ',' +
-            '"serialNumber":"' + JsonEscape(SerialNumber) + '"');
-
-          FLog.LogInfo(Format('PrintCheckJson OK checkNumber=%d serial=%s',
-            [CheckNumber, SerialNumber]));
+          Result := PrintCheckResult(Resp, KktSerial);
+          if ReceiptId <> '' then
+          begin
+            Reply := ParseJsonObjectOrRaise(Result, 'Фискальный ответ', FLog);
+            try
+              if JInt(Reply.GetValue('fiscalParams') as TJSONObject, 'fiscalDocumentNumber') <= 0 then
+                raise Exception.Create('ККТ не вернула номер ФД. Требуется сверка с ФН.');
+              Reply.AddPair('markDecisions', Decisions);
+              Decisions := nil;
+              Result := Reply.ToJSON;
+              FFiscalJournal.Complete(ReceiptId, Digest, Result);
+            finally
+              Reply.Free;
+            end;
+          end;
+          FLog.LogInfo('PrintCheckJson OK');
           ClearMarkCache;
           AfterCommand(Req);
         end;
       end;
       end; // not nonFiscal
     except
+      on E: EShiftExpired do
+      begin
+        // sell/sellReturn ещё не вызывался. Не маскируем известный отказ
+        // неопределённым результатом и не выполняем лишнюю отмену чека.
+        FLog.LogError('PrintCheckJson pre-flight SHIFT_EXPIRED: ' + E.Message);
+        Result := JsonShiftExpired(E.Message);
+      end;
       on E: Exception do
       begin
         FLog.LogError('PrintCheckJson: ' + E.Message);
-        if IsNonFiscal then
-        begin
-          if FEmulation then
-          begin
-            Result := JsonOk('"nonFiscal":true');
-            AfterCommand(Req);
-          end
-          else
-            Result := JsonError(E.Message);
-        end
-        else if FEmulation then
-        begin
-          try
-            CancelReceiptAtol('CancelReceipt after error', False);
-          except
-          end;
-          ClearMarkCache;
-          Inc(FEmulatedCheckNumber);
-          Result := JsonOk(
-            '"checkNumber":' + IntToStr(FEmulatedCheckNumber) + ',' +
-            '"serialNumber":"' + JsonEscape(FEmulatedSerial) + '"');
-          AfterCommand(Req);
-        end
+        if IsNonFiscal or (ReceiptId <> '') then
+          Result := JsonError(E.Message)
         else
         begin
           try
@@ -2527,8 +2705,9 @@ begin
         end;
       end;
     end;
-    Req.Free;
   finally
+    Req.Free;
+    Decisions.Free;
     FLock.Leave;
   end;
 end;
@@ -2536,6 +2715,24 @@ end;
 {-------------------------------------------------------------------------------
  Служебные команды
 -------------------------------------------------------------------------------}
+
+function ShiftResult(const Resp: string; ShiftNumber: Integer): string;
+var
+  Root, Params: TJSONObject;
+begin
+  Root := TJSONObject.ParseJSONValue(Resp) as TJSONObject;
+  try
+    if Root = nil then
+      raise Exception.Create('Нет ответа на операцию со сменой.');
+    Params := Root.GetValue('fiscalParams') as TJSONObject;
+    if (Params = nil) or (ShiftNumber <= 0) or (JInt(Params, 'fiscalDocumentNumber') <= 0) then
+      raise Exception.Create('АТОЛ не вернул реквизиты отчёта о смене.');
+    Result := JsonOk('"documentNumber":' + IntToStr(ShiftNumber) +
+      ',"fiscalParams":' + Params.ToJSON);
+  finally
+    Root.Free;
+  end;
+end;
 
 function TVariantPrint.CloseShiftJson(const Body: string): string;
 var
@@ -2565,13 +2762,8 @@ begin
         raise Exception.Create(ErrDesc);
 
       SessionNumber := ExtractShiftNumberFromAtolResponse(Resp);
-      if FEmulation then
-      begin
-        Inc(FEmulatedSessionNumber);
-        SessionNumber := FEmulatedSessionNumber;
-      end;
 
-      Result := JsonOk('"documentNumber":' + IntToStr(SessionNumber));
+      Result := ShiftResult(Resp, SessionNumber);
       FLog.LogInfo('CloseShiftJson OK documentNumber=' + IntToStr(SessionNumber));
       ClearMarkCache;
       AfterCommand(Req);
@@ -2579,19 +2771,62 @@ begin
       on E: Exception do
       begin
         FLog.LogError('CloseShiftJson: ' + E.Message);
-        if FEmulation then
-        begin
-          Inc(FEmulatedSessionNumber);
-          Result := JsonOk('"documentNumber":' + IntToStr(FEmulatedSessionNumber));
-          ClearMarkCache;
-          AfterCommand(Req);
-        end
-        else
-          Result := JsonError(E.Message);
+        Result := JsonError(E.Message);
       end;
     end;
     V.Free;
   finally
+    FLock.Leave;
+  end;
+end;
+
+function TVariantPrint.CashMovementJson(const Body: string; CashIn: Boolean): string;
+var
+  Req, Job, Op, Reply, Counters: TJSONObject;
+  TaskType, Resp, ErrDesc: string;
+  Amount: Double;
+  ErrCode, ShiftNo: Integer;
+  Opened, Expired: Boolean;
+begin
+  FLock.Enter;
+  Req := nil;
+  Job := nil;
+  Reply := nil;
+  try
+    try
+      Req := ParseJsonObjectOrRaise(Body, 'cash-in/out', FLog);
+      if not (Req.GetValue('cashSum') is TJSONNumber) then
+        raise Exception.Create('cashSum должна быть числом.');
+      Amount := JFloat(Req, 'cashSum');
+      if (Amount <= 0) or (Abs(Amount * 100 - Round(Amount * 100)) > 0.000001) then
+        raise Exception.Create('Требуется положительная сумма с точностью до копейки.');
+      EnsureFRConnected;
+      QueryShiftStatus(Opened, Expired, ShiftNo);
+      if (not Opened) or Expired then
+        raise Exception.Create('Для внесения и выемки требуется открытая смена.');
+      if CashIn then TaskType := 'cashIn' else TaskType := 'cashOut';
+      Job := TJSONObject.Create;
+      Job.AddPair('type', TaskType);
+      Job.AddPair('cashSum', TJSONNumber.Create(Amount));
+      Op := TJSONObject.Create;
+      Job.AddPair('operator', Op);
+      Op.AddPair('name', GetCashierName(Req));
+      if GetCashierInn(Req) <> '' then Op.AddPair('vatin', GetCashierInn(Req));
+      if not ProcessJsonAtol(JsonToPlainText(Job), TaskType, Resp, ErrCode, ErrDesc) then
+        raise Exception.Create(ErrDesc);
+      Reply := ParseJsonObjectOrRaise(Resp, TaskType, FLog);
+      Counters := Reply.GetValue('counters') as TJSONObject;
+      if (Counters = nil) or not (Counters.GetValue('cashSum') is TJSONNumber) then
+        raise Exception.Create('АТОЛ не вернул остаток наличных после операции. Сверьте кассу.');
+      Result := JsonOk('"counters":' + Counters.ToJSON);
+      AfterCommand(Req);
+    except
+      on E: Exception do Result := JsonError(E.Message);
+    end;
+  finally
+    Reply.Free;
+    Job.Free;
+    Req.Free;
     FLock.Leave;
   end;
 end;
@@ -2629,13 +2864,7 @@ begin
       on E: Exception do
       begin
         FLog.LogError('XReportJson: ' + E.Message);
-        if FEmulation then
-        begin
-          Result := JsonOk;
-          AfterCommand(Req);
-        end
-        else
-          Result := JsonError(E.Message);
+        Result := JsonError(E.Message);
       end;
     end;
     V.Free;
@@ -2648,7 +2877,7 @@ function TVariantPrint.OpenShiftJson(const Body: string = ''): string;
 var
   V: TJSONValue;
   Req: TJSONObject;
-  CashierName, CashierInn: string;
+  CashierName, CashierInn, Resp: string;
   SessionNumber: Integer;
   Opened, Expired: Boolean;
 begin
@@ -2668,7 +2897,7 @@ begin
       QueryShiftStatus(Opened, Expired, SessionNumber);
 
       if Expired then
-        raise Exception.Create(
+        raise EShiftExpired.Create(
           'Смена открыта более 24 часов. Снимите Z-отчёт (закрытие смены) и повторите.');
 
       if Opened then
@@ -2682,23 +2911,21 @@ begin
 
       CashierName := GetCashierName(Req);
       CashierInn := GetCashierInn(Req);
-      SessionNumber := DoOpenSession(CashierName, CashierInn);
-
-      Result := JsonOk('"documentNumber":' + IntToStr(SessionNumber));
+      Resp := DoOpenSession(CashierName, CashierInn);
+      SessionNumber := ExtractShiftNumberFromAtolResponse(Resp);
+      Result := ShiftResult(Resp, SessionNumber);
       FLog.LogInfo('OpenShiftJson OK documentNumber=' + IntToStr(SessionNumber));
       AfterCommand(Req);
     except
+      on E: EShiftExpired do
+      begin
+        FLog.LogError('OpenShiftJson pre-flight SHIFT_EXPIRED: ' + E.Message);
+        Result := JsonShiftExpired(E.Message);
+      end;
       on E: Exception do
       begin
         FLog.LogError('OpenShiftJson: ' + E.Message);
-        if FEmulation then
-        begin
-          Inc(FEmulatedSessionNumber);
-          Result := JsonOk('"documentNumber":' + IntToStr(FEmulatedSessionNumber));
-          AfterCommand(Req);
-        end
-        else
-          Result := JsonError(E.Message);
+        Result := JsonError(E.Message);
       end;
     end;
     V.Free;
@@ -2724,8 +2951,8 @@ begin
 
       EnsureFRConnected;
       // Нет открытого чека — не ошибка: cancel-check ещё и сбрасывает FMarkCache
-      if not CancelReceiptAtol('cancelReceipt', False) then
-        FLog.LogInfo('CancelCheckJson: cancelReceipt без документа/с ошибкой — кэш сбрасываем');
+      if ReceiptIsOpen then
+        CancelReceiptAtol('cancelReceipt');
       ClearMarkCache;
       Result := JsonOk;
       FLog.LogInfo('CancelCheckJson OK');
@@ -2736,13 +2963,7 @@ begin
         FLog.LogError('CancelCheckJson: ' + E.Message);
         // Кэш сбрасываем даже при сбое связи — иначе «залипшие» марки блокируют чек
         ClearMarkCache;
-        if FEmulation then
-        begin
-          Result := JsonOk;
-          AfterCommand(Req);
-        end
-        else
-          Result := JsonError(E.Message);
+        Result := JsonError(E.Message);
       end;
     end;
     V.Free;
@@ -2774,6 +2995,7 @@ begin
         raise Exception.Create(ErrDesc);
 
       ClearMarkCache;
+      FMarkBasket := JStr(Req, 'basketId');
       Result := JsonOk;
       FLog.LogInfo('ClearBufferOfMarksJson OK');
       AfterCommand(Req);
@@ -3337,7 +3559,7 @@ begin
 end;
 
 function TVariantPrint.DoOpenSession(const CashierName: string;
-  const CashierInn: string): Integer;
+  const CashierInn: string): string;
 var
   Name, Inn, Json, Resp, ErrDesc: string;
   ErrCode: Integer;
@@ -3355,13 +3577,8 @@ begin
   if not ProcessJsonAtol(Json, 'openShift', Resp, ErrCode, ErrDesc) then
     raise Exception.Create(ErrDesc);
 
-  Result := ExtractShiftNumberFromAtolResponse(Resp);
-  if FEmulation then
-  begin
-    Inc(FEmulatedSessionNumber);
-    Result := FEmulatedSessionNumber;
-  end;
-  FLog.LogInfo('After openShift: shiftNumber=' + IntToStr(Result));
+  Result := Resp;
+  FLog.LogInfo('After openShift: shiftNumber=' + IntToStr(ExtractShiftNumberFromAtolResponse(Resp)));
 end;
 
 procedure TVariantPrint.EnsureSessionOpen(const CashierName: string;
@@ -3373,13 +3590,10 @@ begin
   // Для продажи / проверки марки: нужна открытая смена < 24 ч
   ClearStuckOpenDocument('EnsureSessionOpen');
 
-  if FEmulation then
-    Exit;
-
   QueryShiftStatus(Opened, Expired, ShiftNumber);
 
   if Expired then
-    raise Exception.Create(
+    raise EShiftExpired.Create(
       'Смена открыта более 24 часов. Снимите Z-отчёт (закрытие смены) и повторите.');
 
   if Opened then
@@ -3395,9 +3609,6 @@ var
 begin
   // X-отчёт: смена должна быть открыта; expired допустим; смену не открываем
   ClearStuckOpenDocument('XReport');
-
-  if FEmulation then
-    Exit;
 
   QueryShiftStatus(Opened, Expired, ShiftNumber);
 
@@ -3415,13 +3626,14 @@ begin
   // Z-отчёт: opened и expired допустимы; смену не открываем
   ClearStuckOpenDocument('ZReport');
 
-  if FEmulation then
-    Exit;
-
   QueryShiftStatus(Opened, Expired, ShiftNumber);
 
   if Opened or Expired then
+  begin
+    if Expired then
+      FLog.LogInfo('ZReport: смена старше 24 часов, закрытие разрешено');
     Exit;
+  end;
 
   raise Exception.Create('Смена уже закрыта.');
 end;
@@ -3711,7 +3923,9 @@ begin
     Pos := TJSONObject.Create;
     Org := TJSONObject.Create;
     Org.AddPair('inn', Inn);
-    Pos.AddPair('organization', Org);
+    // fmu-api читает ИНН только из "organisation" (через s). С "organization" ИНН теряется,
+    // организация не определяется и проверка не уходит в ТС ПиОТ.
+    Pos.AddPair('organisation', Org);
 
     CodesArr := TJSONArray.Create;
     CodesArr.AddElement(TJSONString.Create(MarkB64));
@@ -3905,7 +4119,11 @@ begin
     raise Exception.Create('ИНН не задан для проверки разрешительного режима');
 
   ReqJson := BuildDocumentCheckJson(MarkB64, Inn, Fn);
-  Url := Format('http://%s:%d%s', [PERMISSION_FMU_HOST, PERMISSION_FMU_PORT, PERMISSION_FMU_PATH]);
+  if FEmulation then
+    Url := Format('http://%s:%d%s', [PERMISSION_FMU_HOST,
+      FSettings.ReadInteger('KKT', 'EmulatedPermissionPort', PERMISSION_FMU_PORT), PERMISSION_FMU_PATH])
+  else
+    Url := Format('http://%s:%d%s', [PERMISSION_FMU_HOST, PERMISSION_FMU_PORT, PERMISSION_FMU_PATH]);
   FLog.LogInfo('POST /document (РР): ' + Url);
 
   try
@@ -3964,6 +4182,7 @@ begin
     EnsureFRConnected;
 
     CollectMarksFromRequest(Req, MarksB64);
+    SelectMarkBasket(Req);
     ReturnCheck := GetReceiptReturnCheck(Req);
     CheckPermission := JBool(Req, 'checkPermission', False);
     DraftBeer := JBool(Req, 'draftBeer', False) or JBool(Req, 'isDraftBeer', False);

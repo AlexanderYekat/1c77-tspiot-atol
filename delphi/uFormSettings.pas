@@ -1,4 +1,4 @@
-unit uFormSettings;
+﻿unit uFormSettings;
 
 interface
 
@@ -13,6 +13,7 @@ const
   DefaultComNumber = 3;
   DefaultIpPort = 5555;
   DefaultCashierName = 'Кассир';
+  DefaultAutoDisconnect = False;
   DefaultUiMaxLines = 2000;
   DefaultMaxBodyLen = 4096;
 
@@ -37,6 +38,7 @@ type
     edCashierName: TEdit;
     lblCashierInn: TLabel;
     edCashierInn: TEdit;
+    chkAutoDisconnect: TCheckBox;
     gbKKT: TGroupBox;
     chkEmulation: TCheckBox;
     chkTestReceiptMode: TCheckBox;
@@ -85,16 +87,21 @@ type
     function ConnectionTypeToComboIndex(const ConnType: string): Integer;
     function ComboIndexToConnectionType(Index: Integer): string;
   public
-    /// <summary>%ProgramData%\CTO_KSM\kktserver — без прав админа.</summary>
+    /// <summary>%ProgramData%\CTO_KSM\kktserver — без прав админа (или /dir=, /ini=).</summary>
     class function GetDataDirectory: string;
     class function GetSettingsFileName: string;
     class function GetDefaultLogFileName: string;
+    /// <summary>HTTP-порт: /port= или [HttpServer] Port. ASettings = nil — читает файл настроек.</summary>
+    class function GetHttpPort(ASettings: TCustomIniFile): Integer;
     class function Execute(ASettings: TCustomIniFile; ServerRunning: Boolean): Boolean;
     /// <summary>Записывает полный набор настроек по умолчанию (первый запуск).</summary>
     class procedure WriteDefaultSettings(ASettings: TCustomIniFile);
   end;
 
 implementation
+
+uses
+  uAppInstance;
 
 {$R *.dfm}
 
@@ -157,7 +164,11 @@ var
   ConnType: string;
   LegacyPort: Integer;
 begin
-  seHttpPort.Value := FSettings.ReadInteger('HttpServer', 'Port', DefaultHttpPort);
+  seHttpPort.Value := GetHttpPort(FSettings);
+  // Порт из /port= не меняется в настройках — INI остаётся как был
+  seHttpPort.Enabled := TAppInstance.PortParam = 0;
+  if TAppInstance.PortParam <> 0 then
+    lblHttpPort.Caption := 'Порт (/port):';
 
   ConnType := FSettings.ReadString('FRCash', 'ConnectionType', '');
   if ConnType = '' then
@@ -181,6 +192,7 @@ begin
   edRemoteServerAddr.Text := FSettings.ReadString('FRCash', 'RemoteServerAddr', '');
   edCashierName.Text := FSettings.ReadString('FRCash', 'CashierName', DefaultCashierName);
   edCashierInn.Text := FSettings.ReadString('FRCash', 'CashierInn', '');
+  chkAutoDisconnect.Checked := FSettings.ReadBool('KKT', 'AutoDisconnect', DefaultAutoDisconnect);
 
   chkEmulation.Checked := FSettings.ReadBool('KKT', 'Emulation', False);
   chkTestReceiptMode.Checked := FSettings.ReadBool('KKT', 'TestReceiptMode', False);
@@ -209,7 +221,8 @@ end;
 
 procedure TFormSettings.SaveToIni;
 begin
-  FSettings.WriteInteger('HttpServer', 'Port', seHttpPort.Value);
+  if TAppInstance.PortParam = 0 then
+    FSettings.WriteInteger('HttpServer', 'Port', seHttpPort.Value);
 
   FSettings.WriteString('FRCash', 'ConnectionType', ComboIndexToConnectionType(cbConnectionType.ItemIndex));
   FSettings.WriteInteger('FRCash', 'ComNumber', seComNumber.Value);
@@ -218,6 +231,7 @@ begin
   FSettings.WriteString('FRCash', 'RemoteServerAddr', Trim(edRemoteServerAddr.Text));
   FSettings.WriteString('FRCash', 'CashierName', Trim(edCashierName.Text));
   FSettings.WriteString('FRCash', 'CashierInn', Trim(edCashierInn.Text));
+  FSettings.WriteBool('KKT', 'AutoDisconnect', chkAutoDisconnect.Checked);
 
   // Убрать устаревшие ключи Port/Baud/Password, если остались
   FSettings.DeleteKey('FRCash', 'Port');
@@ -368,21 +382,51 @@ class function TFormSettings.GetDataDirectory: string;
 var
   ProgramData: string;
 begin
-  ProgramData := GetEnvironmentVariable('PROGRAMDATA');
-  if ProgramData = '' then
-    ProgramData := 'C:\ProgramData';
-  Result := IncludeTrailingPathDelimiter(ProgramData) + 'CTO_KSM\kktserver';
+  // /dir= или каталог файла из /ini= (если указан с путём)
+  Result := TAppInstance.DataDirParam;
+  if Result = '' then
+    Result := ExtractFileDir(TAppInstance.IniFileParam);
+  if Result = '' then
+  begin
+    ProgramData := GetEnvironmentVariable('PROGRAMDATA');
+    if ProgramData = '' then
+      ProgramData := 'C:\ProgramData';
+    Result := IncludeTrailingPathDelimiter(ProgramData) + 'CTO_KSM\kktserver';
+  end;
   ForceDirectories(Result);
 end;
 
 class function TFormSettings.GetSettingsFileName: string;
 begin
-  Result := IncludeTrailingPathDelimiter(GetDataDirectory) + 'kktserverindy.ini';
+  Result := TAppInstance.IniFileParam;
+  if Result = '' then
+    Result := 'kktserverindy.ini';
+  if ExtractFilePath(Result) = '' then
+    Result := IncludeTrailingPathDelimiter(GetDataDirectory) + Result
+  else
+    ForceDirectories(ExtractFileDir(Result));
 end;
 
 class function TFormSettings.GetDefaultLogFileName: string;
 begin
   Result := IncludeTrailingPathDelimiter(GetDataDirectory) + 'kktserver.log';
+end;
+
+class function TFormSettings.GetHttpPort(ASettings: TCustomIniFile): Integer;
+var
+  Ini: TIniFile;
+begin
+  Result := TAppInstance.PortParam;
+  if Result <> 0 then
+    Exit;
+  if Assigned(ASettings) then
+    Exit(ASettings.ReadInteger('HttpServer', 'Port', DefaultHttpPort));
+  Ini := TIniFile.Create(GetSettingsFileName);
+  try
+    Result := Ini.ReadInteger('HttpServer', 'Port', DefaultHttpPort);
+  finally
+    Ini.Free;
+  end;
 end;
 
 class function TFormSettings.Execute(ASettings: TCustomIniFile; ServerRunning: Boolean): Boolean;
@@ -407,7 +451,11 @@ begin
   if ASettings = nil then
     Exit;
 
-  ASettings.WriteInteger('HttpServer', 'Port', DefaultHttpPort);
+  // Новый каталог под /port= — сразу записать этот порт, чтобы INI с ним совпадал
+  if TAppInstance.PortParam <> 0 then
+    ASettings.WriteInteger('HttpServer', 'Port', TAppInstance.PortParam)
+  else
+    ASettings.WriteInteger('HttpServer', 'Port', DefaultHttpPort);
 
   ASettings.WriteString('FRCash', 'ConnectionType', DefaultConnectionType);
   ASettings.WriteInteger('FRCash', 'ComNumber', DefaultComNumber);
@@ -416,6 +464,7 @@ begin
   ASettings.WriteString('FRCash', 'RemoteServerAddr', '');
   ASettings.WriteString('FRCash', 'CashierName', DefaultCashierName);
   ASettings.WriteString('FRCash', 'CashierInn', '');
+  ASettings.WriteBool('KKT', 'AutoDisconnect', DefaultAutoDisconnect);
 
   ASettings.WriteBool('KKT', 'Emulation', False);
   ASettings.WriteBool('KKT', 'TestReceiptMode', False);

@@ -63,7 +63,7 @@ object FormSettings: TFormSettings
       Left = 0
       Top = 57
       Width = 447
-      Height = 220
+      Height = 248
       Align = alTop
       Caption = ' '#1050#1050#1058' ('#1040#1058#1054#1051') '
       TabOrder = 1
@@ -174,10 +174,19 @@ object FormSettings: TFormSettings
         Height = 23
         TabOrder = 6
       end
+      object chkAutoDisconnect: TCheckBox
+        Left = 16
+        Top = 220
+        Width = 409
+        Height = 17
+        Caption = 
+          #1054#1090#1082#1083#1102#1095#1072#1090#1100#1089#1103' '#1087#1086#1089#1083#1077' '#1082#1086#1084#1072#1085#1076#1099' ('#1085#1077' '#1076#1077#1088#1078#1072#1090#1100' '#1087#1086#1088#1090')'
+        TabOrder = 7
+      end
     end
     object gbKKT: TGroupBox
       Left = 0
-      Top = 277
+      Top = 305
       Width = 447
       Height = 221
       Align = alTop
@@ -287,7 +296,7 @@ object FormSettings: TFormSettings
     end
     object gbLog: TGroupBox
       Left = 0
-      Top = 498
+      Top = 526
       Width = 447
       Height = 185
       Align = alTop
@@ -374,6 +383,8 @@ object FormSettings: TFormSettings
       object seLogMaxBodyLen: TSpinEdit
         Left = 168
         Top = 157
+          Hint = #1051#1080#1084#1080#1090' '#1076#1083#1103' '#1086#1089#1090#1072#1083#1100#1085#1099#1093' HTTP-'#1082#1086#1084#1072#1085#1076'. '#1063#1077#1082#1080' '#1080' '#1087#1088#1086#1074#1077#1088#1082#1080' '#1084#1072#1088#1086#1082' '#1079#1072#1087#1080#1089#1099#1074#1072#1102#1090#1089#1103' '#1087#1086#1083#1085#1086#1089#1090#1100#1102'.'
+          ShowHint = True
         Width = 97
         Height = 24
         MaxValue = 1048576
