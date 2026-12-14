@@ -13,6 +13,7 @@ object kktServerIndyForm: TkktServerIndyForm
   Font.Name = 'Segoe UI'
   Font.Style = []
   WindowState = wsMinimized
+  OnActivate = FormActivate
   OnCloseQuery = FormCloseQuery
   OnCreate = FormCreate
   OnDestroy = FormDestroy
@@ -57,22 +58,82 @@ object kktServerIndyForm: TkktServerIndyForm
     TabOrder = 1
     OnClick = ButtonStopServerClick
   end
-  object LogsMemo: TMemo
+  object LogArea: TPanel
     Left = 24
     Top = 282
     Width = 983
     Height = 293
     Anchors = [akLeft, akTop, akRight, akBottom]
-    Font.Charset = DEFAULT_CHARSET
-    Font.Color = clWindowText
-    Font.Height = -11
-    Font.Name = 'Consolas'
-    Font.Style = []
-    ParentFont = False
-    ReadOnly = True
-    ScrollBars = ssVertical
+    BevelOuter = bvNone
+    ShowCaption = False
     TabOrder = 4
-    WordWrap = False
+    object MarkTimeoutPanel: TPanel
+      AlignWithMargins = True
+      Left = 0
+      Top = 0
+      Width = 983
+      Height = 60
+      Margins.Left = 0
+      Margins.Top = 0
+      Margins.Right = 0
+      Margins.Bottom = 12
+      Align = alTop
+      BevelOuter = bvNone
+      Color = 14086655
+      ParentBackground = False
+      ShowCaption = False
+      ShowHint = True
+      TabOrder = 0
+      Visible = False
+      object MarkTimeoutTitle: TLabel
+        Left = 16
+        Top = 10
+        Width = 760
+        Height = 18
+        Anchors = [akLeft, akTop, akRight]
+        AutoSize = False
+        Font.Charset = DEFAULT_CHARSET
+        Font.Color = 1325410
+        Font.Height = -12
+        Font.Name = 'Segoe UI'
+        Font.Style = [fsBold]
+        ParentFont = False
+      end
+      object MarkTimeoutHelp: TLabel
+        Left = 16
+        Top = 32
+        Width = 760
+        Height = 18
+        Anchors = [akLeft, akTop, akRight]
+        AutoSize = False
+      end
+      object RaiseMarkTimeoutButton: TButton
+        Left = 807
+        Top = 14
+        Width = 160
+        Height = 32
+        Anchors = [akTop, akRight]
+        TabOrder = 0
+        OnClick = RaiseMarkTimeoutButtonClick
+      end
+    end
+    object LogsMemo: TMemo
+      Left = 0
+      Top = 0
+      Width = 983
+      Height = 293
+      Align = alClient
+      Font.Charset = DEFAULT_CHARSET
+      Font.Color = clWindowText
+      Font.Height = -11
+      Font.Name = 'Consolas'
+      Font.Style = []
+      ParentFont = False
+      ReadOnly = True
+      ScrollBars = ssVertical
+      TabOrder = 1
+      WordWrap = False
+    end
   end
   object OptionsButton: TButton
     Left = 854

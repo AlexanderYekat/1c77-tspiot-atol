@@ -8,6 +8,12 @@ uses
   System.Classes, System.DateUtils, Winapi.Windows, Winapi.ActiveX,
   ComObj, uKktLog, uFormSettings, uFiscalJournal;
 
+const
+  ATOL_MARK_TIMEOUT_SECTION = 'FRCash';
+  ATOL_MARK_TIMEOUT_KEY = 'MarkValidationTimeout';
+  // Общий бюджет ожидания ККТ на одну марку, включая перезапуски проверки.
+  ATOL_MARK_DEFAULT_TIMEOUT_SEC = 180;
+
 type
   TCheckMarkTaskEntry = class
     Status: string;
@@ -234,8 +240,6 @@ const
   ATOL_PARAM_JSON_DATA = 65645;
 
   // Проверка марок (как ТаймаутПроверкиМарки / ретраи ТС ПИоТ в BSL)
-  // Общий бюджет ожидания ККТ на одну марку, включая перезапуски проверки.
-  ATOL_MARK_DEFAULT_TIMEOUT_SEC = 180;
   ATOL_MARK_POLL_INTERVAL_MS = 1000;
   ATOL_MARK_TSPIOT_WAIT_MS = 5000;
   ATOL_MARK_MAX_TSPIOT_RETRIES = 3;
@@ -1612,7 +1616,7 @@ end;
 
 function TVariantPrint.GetMarkValidationTimeoutSec: Integer;
 begin
-  Result := FSettings.ReadInteger('FRCash', 'MarkValidationTimeout',
+  Result := FSettings.ReadInteger(ATOL_MARK_TIMEOUT_SECTION, ATOL_MARK_TIMEOUT_KEY,
     ATOL_MARK_DEFAULT_TIMEOUT_SEC);
   if Result < 1 then
     Result := ATOL_MARK_DEFAULT_TIMEOUT_SEC;

@@ -25,6 +25,11 @@ type
   TkktServerIndyForm = class(TForm)
     ButtonStartServer: TButton;
     ButtonStopServer: TButton;
+    LogArea: TPanel;
+    MarkTimeoutPanel: TPanel;
+    MarkTimeoutTitle: TLabel;
+    MarkTimeoutHelp: TLabel;
+    RaiseMarkTimeoutButton: TButton;
     LogsMemo: TMemo;
     HeaderLabel: TLabel;
     VersionLabel: TLabel;
@@ -43,6 +48,8 @@ type
     procedure RefreshKktInfoButtonClick(Sender: TObject);
     procedure KktInfoTimerTimer(Sender: TObject);
     procedure FormCreate(Sender: TObject);
+    procedure FormActivate(Sender: TObject);
+    procedure RaiseMarkTimeoutButtonClick(Sender: TObject);
     procedure ButtonStartServerClick(Sender: TObject);
     procedure FormDestroy(Sender: TObject);
     procedure ButtonStopServerClick(Sender: TObject);
@@ -72,6 +79,8 @@ type
     procedure UnbindLoggerUi;
     function ServerIsRunning: Boolean;
     procedure EnsureSettings;
+    function HasShortMarkTimeout: Boolean;
+    procedure RefreshMarkTimeoutWarning;
     procedure HideToTray;
     procedure RestoreFromTray;
     procedure TrayIconDblClick(Sender: TObject);
@@ -270,6 +279,9 @@ begin
     FTrayIcon.Icon.Assign(Icon);
 
   VersionLabel.Caption := 'Версия: ' + FVersion;
+  MarkTimeoutTitle.Caption := 'На проверку марки отведено 15 с. ККТ может не успеть ответить.';
+  MarkTimeoutHelp.Caption := 'Увеличьте лимит до 180 с. Если ККТ ответит раньше, ожидание сразу закончится.';
+  RaiseMarkTimeoutButton.Caption := 'Установить 180 с';
   ClearKktIdentity('Сервер не запущен');
   ButtonStartServerClick(nil);
 end;
@@ -335,6 +347,56 @@ begin
   FFirstRunMessage := Format(
     'Первый запуск: создан %s (АТОЛ, подключение USB по умолчанию)',
     [IniPath]);
+end;
+
+function TkktServerIndyForm.HasShortMarkTimeout: Boolean;
+begin
+  Result := Assigned(FSettings) and (FSettings.ReadInteger(
+    ATOL_MARK_TIMEOUT_SECTION, ATOL_MARK_TIMEOUT_KEY, 0) = 15);
+end;
+
+procedure TkktServerIndyForm.RefreshMarkTimeoutWarning;
+begin
+  MarkTimeoutPanel.Visible := HasShortMarkTimeout;
+  if MarkTimeoutPanel.Visible then
+    MarkTimeoutPanel.Hint := FSettings.FileName + sLineBreak +
+      '[FRCash] MarkValidationTimeout=15';
+end;
+
+procedure TkktServerIndyForm.FormActivate(Sender: TObject);
+begin
+  RefreshMarkTimeoutWarning;
+end;
+
+procedure TkktServerIndyForm.RaiseMarkTimeoutButtonClick(Sender: TObject);
+begin
+  try
+    // Файл мог измениться, пока окно было открыто.
+    if not HasShortMarkTimeout then
+    begin
+      RefreshMarkTimeoutWarning;
+      MessageDlg('Лимит уже изменён. Настройки оставлены без изменений.',
+        mtInformation, [mbOK], 0);
+      Exit;
+    end;
+    FSettings.WriteInteger(ATOL_MARK_TIMEOUT_SECTION, ATOL_MARK_TIMEOUT_KEY,
+      ATOL_MARK_DEFAULT_TIMEOUT_SEC);
+    if FSettings.ReadInteger(ATOL_MARK_TIMEOUT_SECTION, ATOL_MARK_TIMEOUT_KEY,
+      0) <> ATOL_MARK_DEFAULT_TIMEOUT_SEC then
+      raise EInOutError.Create('Не удалось подтвердить запись в INI.');
+  except
+    on E: Exception do
+    begin
+      MessageDlg('Не удалось установить лимит 180 с. ' + E.Message +
+        sLineBreak + sLineBreak + 'Откройте файл ' + FSettings.FileName +
+        sLineBreak + 'В разделе [FRCash] укажите MarkValidationTimeout=180 и сохраните файл.',
+        mtError, [mbOK], 0);
+      Exit;
+    end;
+  end;
+  RefreshMarkTimeoutWarning;
+  MessageDlg('Лимит увеличен до 180 с. Он действует со следующей проверки марки.' +
+    sLineBreak + 'Перезапускать сервер не нужно.', mtInformation, [mbOK], 0);
 end;
 
 procedure TkktServerIndyForm.HideToTray;
@@ -455,6 +517,7 @@ begin
   EnsureSettings;
   if TFormSettings.Execute(FSettings, ServerIsRunning) then
     FUiLogMaxLines := FSettings.ReadInteger('Log', 'UiMaxLines', 2000);
+  RefreshMarkTimeoutWarning;
 end;
 
 procedure TkktServerIndyForm.SaveLogsButtonClick(Sender: TObject);
@@ -505,6 +568,7 @@ begin
   end;
 
   EnsureSettings;
+  RefreshMarkTimeoutWarning;
   KktPort := TFormSettings.GetHttpPort(FSettings);
   // Порт мог смениться в настройках — он не должен совпадать с портом другого экземпляра
   if not TAppInstance.TryLockPort(KktPort) then
