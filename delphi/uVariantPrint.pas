@@ -31,7 +31,6 @@ type
     TimeStr: string;
     Inst: string;
     Version: string;
-    CheckedAt: UInt64;
   end;
 
   TVariantPrint = class
@@ -58,6 +57,7 @@ type
     FEmulatedSessionNumber: Integer;
     FEmulatedDocumentNumber: Integer;
     FEmulatedShiftOpen: Boolean;
+    FEmulatedMarkReadyAt: UInt64;
     FEmulatedCash: Currency;
 
     // STA-поток для AddIn.Fptr10: Indy и async-задачи вызывают COM не из main thread
@@ -138,7 +138,7 @@ type
     function GetMarkValidationTimeoutSec: Integer;
     function IsTspiotRetryCode(Code: Integer): Boolean;
     procedure CancelMarkValidationQuiet;
-    function WaitMarkValidationReady(CanRetryTspiot: Boolean;
+    function WaitMarkValidationReady(Deadline: UInt64; CanRetryTspiot: Boolean;
       out ResponseJson: string; out ErrorCode: Integer;
       out ErrorDescription: string; out NeedRestart, TimedOut: Boolean): Boolean;
     procedure ClassifyMarkValidationResponse(const ResponseJson: string;
@@ -234,9 +234,9 @@ const
   ATOL_PARAM_JSON_DATA = 65645;
 
   // Проверка марок (как ТаймаутПроверкиМарки / ретраи ТС ПИоТ в BSL)
-  ATOL_MARK_DEFAULT_TIMEOUT_SEC = 15;
+  // Общий бюджет ожидания ККТ на одну марку, включая перезапуски проверки.
+  ATOL_MARK_DEFAULT_TIMEOUT_SEC = 180;
   ATOL_MARK_POLL_INTERVAL_MS = 1000;
-  MARK_DECISION_VALID_MS = 60000;
   ATOL_MARK_TSPIOT_WAIT_MS = 5000;
   ATOL_MARK_MAX_TSPIOT_RETRIES = 3;
 
@@ -1331,8 +1331,6 @@ begin
   if MarkDecoded = '' then
     Exit;
   Result := FMarkCache.TryGetValue(MarkCacheKey(MarkDecoded, ReturnCheck), Entry);
-  if Result and (FMarkBasket <> '') then
-    Result := GetTickCount64 - Entry.CheckedAt < MARK_DECISION_VALID_MS;
 end;
 
 function TVariantPrint.IsMarkFullyOk(const MarkDecoded: string; ReturnCheck,
@@ -1379,7 +1377,6 @@ begin
   Entry.KktWarning := KktWarning;
   if KktValidationJson <> '' then
     Entry.KktValidationJson := KktValidationJson;
-  if not Entry.RrChecked then Entry.CheckedAt := GetTickCount64;
   FMarkCache.AddOrSetValue(Key, Entry);
   FLog.LogInfo(Format('Кэш марки ККТ: accepted=%s code=%d warn=%s len=%d return=%s',
     [BoolToStr(KktAccepted, True), KktResultCode, KktWarning, Length(MarkDecoded),
@@ -1398,8 +1395,6 @@ begin
   Key := MarkCacheKey(MarkDecoded, ReturnCheck);
   if not FMarkCache.TryGetValue(Key, Entry) then
     Entry := Default(TMarkCacheEntry);
-  if not Entry.RrChecked or (Entry.Uuid <> Uuid) or (Entry.TimeStr <> TimeStr) then
-    Entry.CheckedAt := GetTickCount64;
   Entry.RrChecked := True;
   Entry.RrAccepted := RrAccepted;
   Entry.RrCode := RrCode;
@@ -1707,7 +1702,7 @@ var
   V: TJSONValue;
   O: TJSONObject;
   TaskType: string;
-  ShiftNo, I: Integer;
+  ShiftNo, I, EmulatedDelayMs: Integer;
   Payments: TJSONArray;
   Payment: TJSONObject;
   CashChange: Currency;
@@ -1795,10 +1790,19 @@ begin
   else if TaskType = 'continueprint' then
     Result := '{}'
   else if TaskType = 'beginmarkingcodevalidation' then
+  begin
+    EmulatedDelayMs := FSettings.ReadInteger('KKT', 'EmulatedMarkReadyDelayMs', 0);
+    FEmulatedMarkReadyAt := GetTickCount64;
+    if EmulatedDelayMs > 0 then
+      Inc(FEmulatedMarkReadyAt, EmulatedDelayMs);
     Result :=
       '{"offlineValidation":{"fmCheck":false,"fmCheckResult":false,' +
-      '"fmCheckErrorReason":"noKeys"}}'
+      '"fmCheckErrorReason":"noKeys"}}';
+  end
   else if TaskType = 'getmarkingcodevalidationstatus' then
+  begin
+    if GetTickCount64 < FEmulatedMarkReadyAt then
+      Exit('{"ready":false}');
     Result :=
       '{"ready":true,"sentImcRequest":true,' +
       '"driverError":{"code":0,"error":"","description":""},' +
@@ -1807,7 +1811,8 @@ begin
       '"imcStatusInfo":true,"ecrStandAloneFlag":true},' +
       '"markOperatorItemStatus":"itemEstimatedStatusCorrect",' +
       '"markOperatorResponse":{"responseStatus":true,"itemStatusCheck":true},' +
-      '"markOperatorResponseResult":"correct","imcType":"auto","imcModeProcessing":0}}'
+      '"markOperatorResponseResult":"correct","imcType":"auto","imcModeProcessing":0}}';
+  end
   else if TaskType = 'acceptmarkingcode' then
     Result :=
       '{"itemInfoCheckResult":{"ecrStandAloneFlag":true,"imcCheckFlag":true,' +
@@ -2504,23 +2509,11 @@ procedure TVariantPrint.SelectMarkBasket(Req: TJSONObject);
 var
   Basket, Resp, ErrDesc: string;
   ErrCode: Integer;
-  Cached: TMarkCacheEntry;
-  Expired: Boolean;
 begin
   Basket := JStr(Req, 'basketId');
+  // Смена корзины или явный сброс завершают использование подтверждений ККТ и РР.
   if Basket = FMarkBasket then
-  begin
-    if Basket = '' then Exit;
-    Expired := False;
-    for Cached in FMarkCache.Values do
-      if GetTickCount64 - Cached.CheckedAt >= MARK_DECISION_VALID_MS then
-      begin
-        Expired := True;
-        Break;
-      end;
-    if not Expired then Exit;
-    FLog.LogInfo('Истёк срок проверки марки в корзине, очищаем буфер ККТ');
-  end;
+    Exit;
   if not ProcessJsonAtol(BuildAtolJsonClearMarkValidationResult,
     'clearMarkingCodeValidationResult', Resp, ErrCode, ErrDesc) then
     raise Exception.Create(ErrDesc);
@@ -3019,11 +3012,12 @@ begin
   end;
 end;
 
-function TVariantPrint.WaitMarkValidationReady(CanRetryTspiot: Boolean;
+function TVariantPrint.WaitMarkValidationReady(Deadline: UInt64; CanRetryTspiot: Boolean;
   out ResponseJson: string; out ErrorCode: Integer;
   out ErrorDescription: string; out NeedRestart, TimedOut: Boolean): Boolean;
 var
-  I, MaxPolls: Integer;
+  Polls: Integer;
+  Tick, Delay: UInt64;
   Resp, ErrDesc: string;
   ErrCode: Integer;
   StatusObj, DriverErr: TJSONObject;
@@ -3037,12 +3031,12 @@ begin
   NeedRestart := False;
   TimedOut := False;
 
-  MaxPolls := GetMarkValidationTimeoutSec;
-  if MaxPolls < 1 then
-    MaxPolls := ATOL_MARK_DEFAULT_TIMEOUT_SEC;
-
-  for I := 1 to MaxPolls do
+  Polls := 0;
+  // Первый опрос сразу, последний на границе таймаута. Время вызовов драйвера
+  // входит в бюджет, а количество опросов зависит от их длительности.
+  while True do
   begin
+    Inc(Polls);
     if not ProcessJsonAtol(BuildAtolJsonGetMarkValidationStatus,
       'getMarkingCodeValidationStatus', Resp, ErrCode, ErrDesc) then
     begin
@@ -3091,19 +3085,26 @@ begin
 
     if Ready then
     begin
+      FLog.LogInfo(Format('getMarkingCodeValidationStatus: ready=true, опросов=%d', [Polls]));
       ResponseJson := Resp;
       Result := True;
       Exit;
     end;
 
-    FLog.LogDebug(Format('getMarkingCodeValidationStatus: не ready, опрос %d/%d',
-      [I, MaxPolls]));
-    if I < MaxPolls then
-      Sleep(ATOL_MARK_POLL_INTERVAL_MS);
+    Tick := GetTickCount64;
+    if Tick >= Deadline then
+      Break;
+    Delay := Deadline - Tick;
+    FLog.LogDebug(Format('getMarkingCodeValidationStatus: ready=false, опрос=%d осталосьМс=%d',
+      [Polls, Int64(Delay)]));
+    if Delay > ATOL_MARK_POLL_INTERVAL_MS then
+      Delay := ATOL_MARK_POLL_INTERVAL_MS;
+    Sleep(Cardinal(Delay));
   end;
 
   TimedOut := True;
-  ErrorDescription := 'Превышено максимальное число опросов статуса проверки марки';
+  ErrorDescription := 'Истекло время ожидания результата проверки марки на ККТ';
+  FLog.LogError(Format('%s, ready=false, опросов=%d', [ErrorDescription, Polls]));
 end;
 
 procedure TVariantPrint.ClassifyMarkValidationResponse(const ResponseJson: string;
@@ -3577,6 +3578,8 @@ begin
   if not ProcessJsonAtol(Json, 'openShift', Resp, ErrCode, ErrDesc) then
     raise Exception.Create(ErrDesc);
 
+  if FMarkCache.Count > 0 then
+    ClearMarkCache;
   Result := Resp;
   FLog.LogInfo('After openShift: shiftNumber=' + IntToStr(ExtractShiftNumberFromAtolResponse(Resp)));
 end;
@@ -3643,10 +3646,16 @@ function TVariantPrint.CheckSingleMark(const MarkDecoded, MarkB64: string;
 var
   Cached: TMarkCacheEntry;
   EstimatedStatus: string;
-  Attempt, MaxAttempts, ErrCode, ResultCode: Integer;
+  Attempt, MaxAttempts, ErrCode, ResultCode, TimeoutSec: Integer;
+  Deadline: UInt64;
   HasMore, Accepted, NeedRestart, TimedOut: Boolean;
   Resp, ErrDesc, Description, Warning, StatusJson: string;
   LocalResult: Integer;
+
+  function CanRetryAfterWait: Boolean;
+  begin
+    Result := HasMore and (GetTickCount64 + ATOL_MARK_TSPIOT_WAIT_MS < Deadline);
+  end;
 
   procedure FillMarkResult(Obj: TJSONObject; AAccepted: Boolean; ACode: Integer;
     const ADesc, AWarning: string; ALocalResult: Integer;
@@ -3699,13 +3708,20 @@ begin
   if MaxAttempts < 1 then
     MaxAttempts := ATOL_MARK_MAX_TSPIOT_RETRIES;
 
+  TimeoutSec := GetMarkValidationTimeoutSec;
+  Deadline := GetTickCount64 + UInt64(TimeoutSec) * 1000;
   FLog.LogInfo(Format(
-    'beginMarkingCodeValidation: len=%d status=%s return=%s draft=%s',
+    'beginMarkingCodeValidation: len=%d status=%s return=%s draft=%s timeoutSec=%d',
     [Length(MarkDecoded), EstimatedStatus, BoolToStr(ReturnCheck, True),
-     BoolToStr(DraftBeer, True)]));
+     BoolToStr(DraftBeer, True), TimeoutSec]));
 
   for Attempt := 1 to MaxAttempts do
   begin
+    if GetTickCount64 >= Deadline then
+    begin
+      FillMarkResult(Result, False, 0, 'Истекло время ожидания результата проверки марки на ККТ', '', 0, '');
+      Exit;
+    end;
     HasMore := Attempt < MaxAttempts;
 
     if not ProcessJsonAtol(
@@ -3719,7 +3735,7 @@ begin
         CancelMarkValidationQuiet;
         Continue;
       end;
-      if IsTspiotRetryCode(ErrCode) and HasMore then
+      if IsTspiotRetryCode(ErrCode) and CanRetryAfterWait then
       begin
         FLog.LogInfo(Format('beginMarkingCodeValidation: ТС ПИоТ %d — ожидание',
           [ErrCode]));
@@ -3733,10 +3749,10 @@ begin
       Exit;
     end;
 
-    if not WaitMarkValidationReady(HasMore, StatusJson, ErrCode, ErrDesc,
+    if not WaitMarkValidationReady(Deadline, HasMore, StatusJson, ErrCode, ErrDesc,
       NeedRestart, TimedOut) then
     begin
-      if NeedRestart then
+      if NeedRestart and CanRetryAfterWait then
       begin
         CancelMarkValidationQuiet;
         Sleep(ATOL_MARK_TSPIOT_WAIT_MS);
@@ -3758,7 +3774,7 @@ begin
       if not ProcessJsonAtol(BuildAtolJsonAcceptMarkingCode, 'acceptMarkingCode',
         Resp, ErrCode, ErrDesc) then
       begin
-        if IsTspiotRetryCode(ErrCode) and HasMore then
+        if IsTspiotRetryCode(ErrCode) and CanRetryAfterWait then
         begin
           FLog.LogInfo(Format('acceptMarkingCode: ТС ПИоТ %d — повтор', [ErrCode]));
           CancelMarkValidationQuiet;
@@ -4182,7 +4198,6 @@ begin
     EnsureFRConnected;
 
     CollectMarksFromRequest(Req, MarksB64);
-    SelectMarkBasket(Req);
     ReturnCheck := GetReceiptReturnCheck(Req);
     CheckPermission := JBool(Req, 'checkPermission', False);
     DraftBeer := JBool(Req, 'draftBeer', False) or JBool(Req, 'isDraftBeer', False);
@@ -4196,6 +4211,7 @@ begin
     end;
 
     EnsureSessionOpen(CashierName, GetCashierInn(Req));
+    SelectMarkBasket(Req);
 
     MarksOut := TJSONArray.Create;
     Root := TJSONObject.Create;
@@ -4417,7 +4433,7 @@ begin
       TaskId := NewTaskId;
       StartAsyncCheckMark(Body, TaskId);
       Result := JsonOk('"async":true,"taskId":"' + JsonEscape(TaskId) +
-        '","status":"pending"');
+        '","status":"pending","markValidationTimeoutSec":' + IntToStr(GetMarkValidationTimeoutSec));
       Exit;
     end;
 
