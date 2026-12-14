@@ -6,7 +6,7 @@ uses
   System.SysUtils, System.Variants, System.JSON, System.IniFiles,
   System.SyncObjs, System.NetEncoding, System.Generics.Collections,
   System.Classes, System.DateUtils, Winapi.Windows, Winapi.ActiveX,
-  ComObj, uKktLog, uFormSettings, uFiscalJournal;
+  ComObj, uKktLog, uFormSettings, uFiscalJournal, uAtolReceiptClient;
 
 const
   ATOL_MARK_TIMEOUT_SECTION = 'FRCash';
@@ -95,7 +95,8 @@ type
       out ErrorDescription: string): Boolean;
 
     /// <summary>Клиентский JSON чека → JSON-задание АТОЛ sell/sellReturn (как СформироватьJSONЧека).</summary>
-    function BuildAtolReceiptJson(Req: TJSONObject): string;
+    function BuildAtolReceiptJson(Req: TJSONObject;
+      const Client: TAtolReceiptClient): string;
     function BuildAtolReceiptItem(Item: TJSONObject; ReturnCheck: Boolean;
       DefaultDepartment: Integer): TJSONObject;
     function BuildAtolImcParams(Item: TJSONObject; const MarkB64: string;
@@ -815,7 +816,10 @@ begin
 
   EnsureFRConnected;
 
-  FLog.LogDebug(Format('[ATOL] %s REQUEST: %s', [Stage, JsonText]));
+  if Stage = 'sell/sellReturn' then
+    FLog.LogDebug(Format('[ATOL] %s REQUEST: %s', [Stage, ReceiptForLog(JsonText)]))
+  else
+    FLog.LogDebug(Format('[ATOL] %s REQUEST: %s', [Stage, JsonText]));
 
   if FEmulation then
   begin
@@ -2308,7 +2312,8 @@ begin
   end;
 end;
 
-function TVariantPrint.BuildAtolReceiptJson(Req: TJSONObject): string;
+function TVariantPrint.BuildAtolReceiptJson(Req: TJSONObject;
+  const Client: TAtolReceiptClient): string;
 var
   Job, Op, Item, AtolItem: TJSONObject;
   ItemsIn, ItemsOut, PaymentsOut: TJSONArray;
@@ -2337,6 +2342,8 @@ begin
         Op.AddPair('vatin', CashierInn);
       Job.AddPair('operator', Op);
     end;
+
+    Client.AddTo(Job);
 
     DefaultDept := JInt(Req, 'department', 1);
     ItemsOut := TJSONArray.Create;
@@ -2564,6 +2571,7 @@ var
   Items: TJSONArray;
   CashierName, PreflightErr, AtolJson, Resp, ErrDesc, Desc: string;
   ReceiptId, Digest, KktSerial: string;
+  Client: TAtolReceiptClient;
   Entry, Reply: TJSONObject;
   Decisions: TJSONArray;
   Marks: TArray<string>;
@@ -2580,7 +2588,8 @@ begin
     try
       FLog.LogInfo('PrintCheckJson begin');
 
-      Req := ParseJsonObjectOrRaise(Body, 'PrintCheckJson', FLog);
+      // В ошибке разбора достаточно длины, начало чека может содержать контакт.
+      Req := ParseJsonObjectOrRaise(Body, 'PrintCheckJson', nil);
       IsNonFiscal := SameText(Trim(JStr(Req, 'type')), 'nonFiscal');
 
       // Слип / нефискальный документ АТОЛ (как ПечатьСлипаЧерезВнешнююПрограмму в 1С)
@@ -2603,6 +2612,16 @@ begin
           end;
         finally
           Entry.Free;
+        end;
+      end;
+      // До открытия смены, проверки марок и создания записи фискализации.
+      if not IsNonFiscal then
+      begin
+        PreflightErr := Client.ReadFrom(Req);
+        if PreflightErr <> '' then
+        begin
+          FLog.LogError('PrintCheckJson: ' + PreflightErr);
+          Exit(JsonError(PreflightErr));
         end;
       end;
       EnsureFRConnected;
@@ -2631,9 +2650,9 @@ begin
       else
       begin
         if ReceiptId <> '' then Decisions := ApplyReceiptPermissions(Req);
-        AtolJson := BuildAtolReceiptJson(Req);
+        AtolJson := BuildAtolReceiptJson(Req, Client);
         FLog.LogInfo('PrintCheckJson ATOL JSON: ' +
-          JsonBodyPreviewPlain(AtolJson, 800));
+          JsonBodyPreviewPlain(ReceiptForLog(AtolJson), 800));
 
         if FTestReceiptMode then
         begin

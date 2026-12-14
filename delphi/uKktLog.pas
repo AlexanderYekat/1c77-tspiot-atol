@@ -41,13 +41,43 @@ type
     property OnLogLine: TKktLogLineEvent read FOnLogLine write FOnLogLine;
   end;
 
+// Скрываем только реквизиты покупателя, сохраняя позиции, оплаты и марки.
+function ReceiptForLog(const Body: string): string;
+
 implementation
 
 uses
-  Winapi.Windows, System.IOUtils, System.Hash, System.Zip;
+  Winapi.Windows, System.IOUtils, System.Hash, System.Zip, System.JSON;
 
 const
   LogRetentionDays = 10;
+
+function ReceiptForLog(const Body: string): string;
+var
+  Parsed: TJSONValue;
+  Receipt: TJSONObject;
+begin
+  if Body = '' then Exit('');
+  Result := '[некорректный JSON чека]';
+  try
+    Parsed := TJSONObject.ParseJSONValue(Body);
+    try
+      if not (Parsed is TJSONObject) then Exit;
+      Receipt := TJSONObject(Parsed);
+      if Receipt.GetValue('clientInfo') = nil then Exit(Body);
+      repeat
+        Receipt.RemovePair('clientInfo').Free;
+      until Receipt.GetValue('clientInfo') = nil;
+      Receipt.AddPair('clientInfo', '[скрыто]');
+      Result := Receipt.ToJSON;
+    finally
+      Parsed.Free;
+    end;
+  except
+    // При ошибке разбора в журнал не должен попасть исходный текст с контактом.
+    Result := '[некорректный JSON чека]';
+  end;
+end;
 
 { TKktLogger }
 
@@ -311,7 +341,10 @@ begin
      not ShouldLogHealthRequest then
     Exit;
 
-  BodyPart := Body;
+  if SameText(Path, '/print-check') then
+    BodyPart := ReceiptForLog(Body)
+  else
+    BodyPart := Body;
   RespPart := Response;
   // Receipt items, marking codes and their decisions must survive export in full.
   if not (SameText(Path, '/print-check') or SameText(Path, '/check-marks') or

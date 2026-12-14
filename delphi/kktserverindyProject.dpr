@@ -6,6 +6,7 @@ uses
   uFormSettings in 'uFormSettings.pas' {FormSettings},
   uHttpServerFmu in 'uHttpServerFmu.pas',
   uVariantPrint in 'uVariantPrint.pas',
+  uAtolReceiptClient in 'uAtolReceiptClient.pas',
   uFiscalJournal in 'uFiscalJournal.pas',
   uKktLog in 'uKktLog.pas',
   uAppInstance in 'uAppInstance.pas';

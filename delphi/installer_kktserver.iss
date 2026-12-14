@@ -1,6 +1,6 @@
 ; Installation script for Delphi KKT server (GUI + HTTP)
 #define MyAppName "KKT Server TSPiOT"
-#define MyAppVersion "2026.07.23.03"
+#define MyAppVersion "2026.12.14.04"
 #define MyAppPublisher "CTO KSM"
 #define MyAppExeName "kktserverindyProject.exe"
 #define MyAppDirName "kktserver"

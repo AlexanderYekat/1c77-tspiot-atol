@@ -28,6 +28,11 @@ JSON делится на две части:
 | `taxationType` | string | да | СНО: `osn`, `usnIncome`, `usnIncomeOutcome`, `esn`, `patent` | `taxationType` (коды АТОЛ) |
 | `operator.name` | string | да | ФИО кассира | `operator.name` (+ открытие смены) |
 | `operator.vatin` / `cashierInn` | string | нет | ИНН кассира | `operator.vatin` |
+| `electronically` | boolean | нет | Печатать без бумаги при `true`. Контакт и вид оплаты не меняют этот флаг. | `electronically` |
+| `clientInfo.emailOrPhone` | string | нет | Почта или телефон покупателя | `clientInfo.emailOrPhone` |
+| `clientInfo.name` | string | нет | Имя или наименование покупателя | `clientInfo.name` |
+| `clientInfo.vatin` | string | нет | ИНН покупателя с ведущими нулями | `clientInfo.vatin` |
+| `clientInfo.address` | string | нет | Адрес покупателя | `clientInfo.address` |
 | `payments` | array | да | Оплаты (см. ниже) | `payments[]` |
 | `total` | number | да | Итог чека | `total` |
 | `items` | array | да | Позиции и текст (см. ниже) | `items[]` |
