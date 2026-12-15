@@ -342,6 +342,12 @@ begin
       ResultJson := FVariantPrint.CheckMarkStatusJson(ARequestInfo.Params.Values['taskId']);
       WriteJson(AResponseInfo, ResultJson);
     end
+    else if (Method = 'POST') and (Path = '/check-marks/status') then
+    begin
+      Body := ReadBody(ARequestInfo);
+      ResultJson := FVariantPrint.CheckMarkStatusesJson(Body);
+      WriteJson(AResponseInfo, ResultJson);
+    end
     else
     begin
       WriteError(AResponseInfo, 'Not found: ' + Method + ' ' + Path, 404);

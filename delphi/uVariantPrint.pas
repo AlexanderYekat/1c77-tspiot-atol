@@ -13,10 +13,12 @@ const
   ATOL_MARK_TIMEOUT_KEY = 'MarkValidationTimeout';
   // Общий бюджет ожидания ККТ на одну марку, включая перезапуски проверки.
   ATOL_MARK_DEFAULT_TIMEOUT_SEC = 180;
+  MAX_MARK_STATUS_BATCH = 256;
 
 type
   TCheckMarkTaskEntry = class
     Status: string;
+    Started: Boolean;
     ResultJson: string;
     CreatedAt: TDateTime;
   end;
@@ -208,7 +210,8 @@ type
     function ConnectJson: string;
     function ClearBufferOfMarksJson(const Body: string = ''): string;
     function CheckMarkJson(const Body: string): string;
-    function CheckMarkStatusJson(const TaskId: string): string;
+    function CheckMarkStatusJson(const TaskId: string; ForBatch: Boolean = False): string;
+    function CheckMarkStatusesJson(const Body: string): string;
 
     property Logger: TKktLogger read FLog;
     property Emulation: Boolean read FEmulation;
@@ -3322,11 +3325,11 @@ var
   Entry: TCheckMarkTaskEntry;
   I, RemoveCount: Integer;
 begin
-  if FMarkTasks.Count <= 50 then
+  if FMarkTasks.Count <= MAX_MARK_STATUS_BATCH then
     Exit;
 
   Keys := FMarkTasks.Keys.ToArray;
-  RemoveCount := FMarkTasks.Count - 50;
+  RemoveCount := FMarkTasks.Count - MAX_MARK_STATUS_BATCH;
   for I := 0 to High(Keys) do
   begin
     if RemoveCount <= 0 then
@@ -3334,7 +3337,8 @@ begin
     Key := Keys[I];
     if FMarkTasks.TryGetValue(Key, Entry) then
     begin
-      if (Entry.Status <> 'pending') or (MinutesBetween(Now, Entry.CreatedAt) > 60) then
+      if ((Entry.Status <> 'pending') and (MinutesBetween(Now, Entry.CreatedAt) >= 5))
+        or (MinutesBetween(Now, Entry.CreatedAt) > 60) then
       begin
         FMarkTasks.Remove(Key);
         Dec(RemoveCount);
@@ -4393,6 +4397,13 @@ begin
       FLock.Enter;
       try
         try
+          FMarkTasksLock.Enter;
+          try
+            if FMarkTasks.TryGetValue(TaskId, TaskEntry) then
+              TaskEntry.Started := True;
+          finally
+            FMarkTasksLock.Leave;
+          end;
           // CheckMarkInternal пишет marks[] (+ permission) в FMarkCache
           JsonResult := CheckMarkInternal(Body);
         except
@@ -4471,11 +4482,12 @@ begin
   end;
 end;
 
-function TVariantPrint.CheckMarkStatusJson(const TaskId: string): string;
+function TVariantPrint.CheckMarkStatusJson(const TaskId: string; ForBatch: Boolean): string;
 var
   Entry: TCheckMarkTaskEntry;
   Root: TJSONObject;
   Parsed: TJSONValue;
+  TaskStatus, TaskJson: string;
 begin
   if Trim(TaskId) = '' then
     Exit(JsonError('taskId is required'));
@@ -4483,25 +4495,86 @@ begin
   FMarkTasksLock.Enter;
   try
     if not FMarkTasks.TryGetValue(TaskId, Entry) then
+    begin
+      if ForBatch then
+        Exit('{"result":0,"description":"task not found","status":"missing","taskId":"' + JsonEscape(TaskId) + '"}');
       Exit(JsonError('task not found'));
+    end;
 
     if Entry.Status = 'pending' then
+    begin
+      if ForBatch and not Entry.Started then
+        Exit(JsonOk('"taskId":"' + JsonEscape(TaskId) + '","status":"pending","queued":true'));
       Exit(JsonOk('"taskId":"' + JsonEscape(TaskId) + '","status":"pending"'));
-
-    Parsed := TJSONObject.ParseJSONValue(Entry.ResultJson);
+    end;
+    TaskStatus := Entry.Status;
+    TaskJson := Entry.ResultJson;
+  finally
+    FMarkTasksLock.Leave;
+  end;
+  // Сам JSON собираем без блокировки, в том числе при опросе длинного чека.
+  Parsed := TJSONObject.ParseJSONValue(TaskJson);
+  try
     if not (Parsed is TJSONObject) then
       Exit(JsonError('invalid task result'));
 
     Root := TJSONObject(Parsed);
+    Root.AddPair('taskId', TaskId);
+    Root.AddPair('status', TaskStatus);
+    Result := JsonToPlainText(Root);
+  finally
+    Parsed.Free;
+  end;
+end;
+
+function TVariantPrint.CheckMarkStatusesJson(const Body: string): string;
+var
+  Request, IdList: TJSONValue;
+  Ids: TJSONArray;
+  Seen: TDictionary<string, Boolean>;
+  Results: TArray<string>;
+  Id: string;
+  Guid: TGUID;
+  I: Integer;
+begin
+  Request := TJSONObject.ParseJSONValue(Body);
+  try
+    if not (Request is TJSONObject) then
+      Exit(JsonError('JSON object expected'));
+    IdList := TJSONObject(Request).GetValue('taskIds');
+    if not (IdList is TJSONArray) then
+      Exit(JsonError('taskIds array is required'));
+    Ids := TJSONArray(IdList);
+    if (Ids.Count < 1) or (Ids.Count > MAX_MARK_STATUS_BATCH) then
+      Exit(JsonError('taskIds count must be 1..' + IntToStr(MAX_MARK_STATUS_BATCH)));
+    SetLength(Results, Ids.Count);
+    Seen := TDictionary<string, Boolean>.Create;
     try
-      Root.AddPair('taskId', TaskId);
-      Root.AddPair('status', Entry.Status);
-      Result := JsonToPlainText(Root);
+      for I := 0 to Ids.Count - 1 do
+      begin
+        if not (Ids.Items[I] is TJSONString) then
+          Exit(JsonError('invalid taskId'));
+        Id := Ids.Items[I].Value;
+        if Length(Id) <> 36 then
+          Exit(JsonError('invalid taskId'));
+        try
+          Guid := StringToGUID('{' + Id + '}');
+        except
+          on E: EConvertError do
+            Exit(JsonError('invalid taskId'));
+        end;
+        Id := Copy(GUIDToString(Guid), 2, 36);
+        if Seen.ContainsKey(LowerCase(Id)) then
+          Exit(JsonError('duplicate taskId'));
+        Seen.Add(LowerCase(Id), True);
+        Results[I] := CheckMarkStatusJson(Id, True);
+      end;
+      Result := JsonOk('"tasks":[' + string.Join(',', Results) + ']');
     finally
-      Root.Free;
+      Seen.Free;
     end;
   finally
-    FMarkTasksLock.Leave;
+    Request.Free;
   end;
 end;
 
